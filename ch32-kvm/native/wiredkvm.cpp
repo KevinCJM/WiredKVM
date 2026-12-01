@@ -33,6 +33,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <netinet/tcp.h>
 #include <netinet/in.h>
@@ -97,8 +98,12 @@ public:
         } else {
             // O_NONBLOCK prevents a removed USB serial device from hanging
             // pointer release; the application consumes only WK1 frames.
-            fd_ = ::open(address.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+            fd_ = ::open(address.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
             if (fd_ < 0) throw std::runtime_error("Cannot open USB COM: " + address);
+            if (cdc && ::flock(fd_, LOCK_EX | LOCK_NB) < 0) {
+                ::close(fd_); fd_ = -1;
+                throw std::runtime_error("USB control interface is busy");
+            }
             termios cfg{};
             if (tcgetattr(fd_, &cfg) != 0) throw std::runtime_error("serial tcgetattr failed");
             cfmakeraw(&cfg);
@@ -531,6 +536,23 @@ static void live_macos(Sender &sender, const std::string &binary, bool iphone_ta
                        const std::string &file_socket, wk::ClipboardChannel *clipboard, int baud,
                        const std::string &setup_image, const std::string &setup_socket, bool setup_flash,
                        bool input_only = false, const std::string &raw_touch = {}) {
+    if (const char *profile = std::getenv("WK_CH32_TARGET_PROFILE")) {
+        const std::string name(profile);
+        if (name != "windows" && name != "mac") throw std::runtime_error("Invalid CH32 target profile");
+        const int id = name == "windows" ? 2 : 1;
+        try {
+            for (auto request : {wk::Event{'O', id, 0}, wk::Event{'S', 0, 0}}) {
+                // A matching WAIT proves USB1 is alive while USB2 enumerates.
+                // An unanswered command or an error still ends this session.
+                while (!stopping.load() && !sender.reply(sender.send(request), 800, true))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (stopping.load()) return;
+            }
+        } catch (const std::exception &) {
+            if (stopping.load()) return;
+            throw;
+        }
+    }
     if (absolute_mouse) sender.require_absolute(); // Must succeed before any EventTap exists.
     sender.reply(sender.send({'R', 0, 0}));
     sender.reply(sender.send({'S', 0, 0}));
@@ -915,6 +937,7 @@ static void live_macos(Sender &sender, const std::string &binary, bool iphone_ta
                         continue;
                     }
                     if (clipboard && !input_only && (line.rfind("C SELECT ", 0) == 0 || line.rfind("C CONTEXT ", 0) == 0 ||
+                                      line.rfind("C WINPASTE ", 0) == 0 || line.rfind("C REPLAY ", 0) == 0 ||
                                       line.rfind("C COPY ", 0) == 0 || line.rfind("C PASTE ", 0) == 0 ||
                                       line.rfind("C CANCEL ", 0) == 0)) {
                         if (line.size() <= 256) {

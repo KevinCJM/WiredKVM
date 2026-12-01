@@ -33,11 +33,12 @@ inline bool clipboard_decimal(const std::string &word) {
     return true;
 }
 inline bool clipboard_v2_control(const std::string &verb, const std::string &token) {
+    if (verb == "WINDOW") return clipboard_decimal(token);
     if (verb == "RESULT") {
         const auto dot = token.find('.');
         if (dot == std::string::npos || !clipboard_decimal(token.substr(0, dot))) return false;
         const auto result = token.substr(dot + 1);
-        return result == "blocked" || result == "cancelled" ||
+        return result == "blocked" || result == "cancelled" || result == "pasted" ||
             (result.rfind("ready.", 0) == 0 && clipboard_decimal(result.substr(6)));
     }
     if (verb != "ROUTE" || token.size() > 188) return false;
@@ -57,6 +58,9 @@ inline bool clipboard_v2_intent(const std::vector<std::string> &fields) {
         clipboard_decimal(fields[5]) && clipboard_decimal(fields[6]);
     if (fields[1] == "CONTEXT") return fields.size() == 5 && clipboard_decimal(fields[2]) &&
         side(fields[3]) && clipboard_decimal(fields[4]);
+    if (fields[1] == "REPLAY") return fields.size() == 3 && clipboard_decimal(fields[2]);
+    if (fields[1] == "WINPASTE") return fields.size() == 8 && fields[3] == "1" &&
+        std::all_of(fields.begin() + 2, fields.end(), clipboard_decimal);
     if (fields[1] == "PASTE") return fields.size() == 7 && clipboard_decimal(fields[2]) &&
         side(fields[3]) && clipboard_decimal(fields[4]) && clipboard_decimal(fields[5]) && clipboard_decimal(fields[6]);
     return false;

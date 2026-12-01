@@ -1,6 +1,6 @@
 # WiredKVM
 
-通过有线 USB 在两台电脑间共享键鼠，并开发双向剪贴板和文件传输。当前先验证 **MacBook ↔ Mac mini**；后续目标包括 Mac ↔ Windows。
+通过有线 USB 在两台电脑间共享键鼠，并开发双向剪贴板和文件传输。当前先验证 **MacBook ↔ Mac mini**；Windows 11 x64 ↔ Mac 已有跨系统候选，使用方式及实机验收范围见 [Windows 说明](windows/README.md)。
 
 这是正在开发的硬件与软件原型，尚未完成全部功能。量产板（CH32V407 U 盘形态，R1）已画完并通过软件检查，尚未打样。
 

@@ -41,6 +41,7 @@ class InputSafetyTests(unittest.TestCase):
             (work / "compile.log").write_text(built.stdout + built.stderr)
             if built.returncode:
                 raise AssertionError(built.stderr)
+        cls.work = work
         print("INPUT_SAFETY_FIXTURES_RETAINED", work)
 
     def run_case(self, flag):
@@ -56,6 +57,42 @@ class InputSafetyTests(unittest.TestCase):
         self.assertEqual([r for r in rows if r == "R 0 0"], ["R 0 0"])
         self.assertFalse(any(r.startswith(("M ", "T ", "W ", "H D ")) for r in rows))
         self.assertTrue(any(r.startswith("CAPTURE_INPUT_SAFETY_PASS") for r in rows))
+
+    def test_missing_callback_recovers_without_overriding_user_disable_or_protection(self):
+        rows = self.run_case("--self-test-input-recovery")
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].startswith("CAPTURE_INPUT_RECOVERY_PASS"))
+        for marker in ["missed_callback=true", "bounded_retry=true", "user_disable_latched=true",
+                       "protected_no_repair=true", "edge_rearm=true", "optional_gesture=true"]:
+            self.assertIn(marker, rows[0])
+
+    def test_input_state_has_process_identity_and_bounded_heartbeat(self):
+        rows = self.run_case("--self-test-input-state-reporting")
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].startswith("CAPTURE_INPUT_STATE_PASS"))
+        for marker in ["identity=true", "exact_fields=true", "transitions=true", "heartbeat=true",
+                       "monotonic_sequence=true"]:
+            self.assertIn(marker, rows[0])
+
+    def test_capture_without_optional_gesture_features_keeps_recovery_buildable(self):
+        work = self.work / "without-optional-gestures"
+        work.mkdir(exist_ok=True)
+        main = work / "main.swift"
+        main.write_bytes((ROOT / SOURCES[0]).read_bytes())
+        binary = work / "macos-capture"
+        command = ["/usr/bin/swiftc", "-Onone", "-target", platform.machine() + "-apple-macosx13.0",
+                   "-module-cache-path", str(work / "modules"), "-framework", "ApplicationServices",
+                   "-framework", "Cocoa", "-framework", "IOKit", "-lcompression", str(main),
+                   *[str(ROOT / name) for name in SOURCES[1:]], "-o", str(binary)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        (work / "compile.log").write_text(result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = dict(os.environ, WK_TARGET_ABSOLUTE="1", WK_WIRED_INPUT="1", WK_WIRED_CLIPBOARD="1")
+        env.pop("WK_RAW_TOUCH_HELPER", None)
+        result = subprocess.run([str(binary), "--self-test-input-recovery"], env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CAPTURE_INPUT_RECOVERY_PASS", result.stdout)
 
     def test_keyboard_drag_and_scroll_serializers_are_preserved(self):
         for flag in ["--self-test-key-events", "--self-test-mouse-drag", "--self-test-scroll"]:

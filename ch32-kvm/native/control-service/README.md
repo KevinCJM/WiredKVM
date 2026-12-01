@@ -36,7 +36,9 @@ launchctl disable gui/$(id -u)/com.wiredkvm.control-autostart
 launchctl bootout gui/$(id -u)/com.wiredkvm.control-autostart
 ```
 
-状态在 `~/Library/Application Support/WiredKVM/control-autostart/state/status.txt`。`session.tsv` 是带进程创建时间的接管记录，不能只按旧 PID 操作。
+状态在配置的 `state_dir` 目录下的 `status.txt`。`status=running` 表示控制进程在运行。便携模式另报 `input_state` 和 `gesture_state`。`secureInput` 表示系统安全输入正在保护本机，`disabledTap` 和 `settling` 表示捕获器正在等待恢复，`tapUnavailable` 和 `permissionDenied` 表示需要检查捕获器或授权。`ready` 表示 Book 可以接收新的跨屏动作。`unknown` 表示尚未取得新鲜的捕获状态。
+
+控制服务只接受与当前 `host → native → capture` 进程链相符的状态。`session.tsv` 保存带进程创建时间的接管记录。私有 `input-status.tsv` 记录捕获器心跳，接管后须收到新心跳，超过 3 秒没有推进则回到 `unknown`。升级结果依据本次启动的新鲜 `ready` 状态及当前 LaunchAgent 的身份。
 
 重启验收必须指 Book 登录后的用户桌面；FileVault 解锁前不属于本服务运行范围。单元测试和 launchd 重载不是一次真实重启的证据。
 
@@ -44,6 +46,6 @@ launchctl bootout gui/$(id -u)/com.wiredkvm.control-autostart
 
 ## 可选便携模式
 
-配置须同时设置 `portable_host`、`portable_runtime` 和各自 `*_sha256`；`native`、`capture`、`relay` 仍须有固定路径和哈希。新协调器在输出 `CH32_INPUT_READY` 后才算输入就绪，监督器核对完整进程路径及创建时间，管理 host→native→capture 和 host→relay 两条父子关系。`seed-portable CONFIG HOST_PID` 仅接管身份、父子关系及设备占用均相符的现有会话。
+配置须同时设置 `portable_host`、`portable_runtime` 和各自 `*_sha256`。`native`、`capture`、`relay` 仍须有固定路径和哈希。`CH32_CAPTURE_STARTED` 确认主捕获器已启动，并允许装载程序盘。安全输入暂停及可选手势降级各自上报，服务保持运行。`seed-portable CONFIG HOST_PID` 仅接管身份、父子关系及设备占用均相符的现有会话。
 
 便携模式可通过上述带备份和预检的流程迁移到同一 Book 登录项。命令行授权、只读预检、进程退出恢复、真实登录重启和睡眠唤醒须分别验收；不要用前几项替代真实重启结果。升级保留固定输入二进制、配置、授权身份及可回退的输入通道，实际安装与物理验收状态单独记录。

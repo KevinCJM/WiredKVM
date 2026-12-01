@@ -67,6 +67,17 @@ if CommandLine.arguments.contains("--fixture-routing") {
         receiveClipboardControl("RESULT",token:p.token+"."+status+(status=="ready" ? ".\(fixtureRevision)":""))
     }
     switch scenario {
+    case "windows-guarded-replay":
+        receiveClipboardControl("WINDOW",token:"17")
+        let stale=crossPaste(source:0)
+        precondition(fixtureIntents.last!.hasPrefix("WINPASTE ") && fixtureIntents.last!.hasSuffix(" 17"))
+        fixturePID += 1; result(stale)
+        precondition(fixtureIntents.last=="CANCEL "+stale.token && fixtureReplays.isEmpty)
+        _ = route(sample(9,.keyUp))
+        let live=crossPaste(source:0)
+        result(live);result(live)
+        precondition(fixtureIntents.filter{$0=="REPLAY "+live.token}.count==1 && fixtureReplays.isEmpty)
+        result(live,"pasted");precondition(clipboardIntents.paste==nil)
     case "copy-local-native","copy-remote-native":
         activeClient=scenario=="copy-remote-native"
         precondition(route(sample(8)) == !activeClient && route(sample(8,.keyUp)) == !activeClient)
@@ -147,15 +158,31 @@ if CommandLine.arguments.contains("--fixture-routing") {
             str(fixture),'-o',str(cls.binary)],capture_output=True,text=True,timeout=100)
         if result.returncode:raise AssertionError(result.stderr)
 
+    def test_windows_target_semantic_and_physical_keyboard(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                env = dict(os.environ, WK_CH32_TARGET_PROFILE='windows', WK_CROSS_RAW_SHORTCUTS=str(int(raw)))
+                output = subprocess.run([self.binary, '--self-test-windows-shortcuts'], env=env,
+                                        capture_output=True, text=True, check=True, timeout=10)
+                want = ['U 8 0'] if raw else []
+                for usage in [6, 27, 25, 4]:
+                    if not raw:
+                        want.append('U 8 0' if usage == 4 else 'U 1 0')
+                    want.extend([f'T {usage} 1', f'T {usage} 0'])
+                    if not raw and usage != 4:
+                        want.append('U 0 0')
+                self.assertEqual(output.stdout.splitlines(), want + ['U 0 0'])
+
     def run_scenario(self,scenario):
         env=dict(os.environ,WK_TARGET_ABSOLUTE='1',WK_WIRED_CLIPBOARD='1')
         for key in ('WK_TARGET_IPHONE','WK_FILE_TRANSFER','WK_CLIPBOARD_SYNC'):env.pop(key,None)
+        if scenario=='windows-guarded-replay':env['WK_CH32_TARGET_PROFILE']='windows'
         result=subprocess.run([str(self.binary),'--fixture-routing',scenario],env=env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('WIRED_CLIPBOARD_ROUTING_PASS '+scenario,result.stdout)
 
 
-SCENARIOS=['copy-local-native','copy-remote-native','copy-repeat','native-copy-before-projection',
+SCENARIOS=['windows-guarded-replay','copy-local-native','copy-remote-native','copy-repeat','native-copy-before-projection',
  'native-cut-before-projection','same-revision-book','same-revision-mini','return-to-old-side',
  'unknown-source-native','unknown-version-refresh','cut-cross-guard','paste-cancel','paste-focus',
  'paste-expired','paste-epoch','paste-token','paste-local-revision','menu-local-wins','offline-native','same-side-native',

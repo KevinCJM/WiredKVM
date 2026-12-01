@@ -57,3 +57,6 @@
 
 # macOS AppleDouble files created on the exFAT volume
 ._*
+
+# Local review and agent memory
+/docs/.ai-hermes-user-memory/

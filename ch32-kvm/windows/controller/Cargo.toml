@@ -1,0 +1,17 @@
+[package]
+name = "wiredkvm-windows-controller"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib","rlib"]
+
+[target.'cfg(windows)'.dependencies]
+wiredkvm-windows-usb = { path = "../usb" }
+wiredkvm-windows-clipboard = { path = "../clipboard" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

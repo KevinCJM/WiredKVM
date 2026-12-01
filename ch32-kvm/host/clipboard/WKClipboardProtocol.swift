@@ -237,9 +237,13 @@ final class WKLink {
         case .hello:
             guard r.payload.isEmpty, r.flags == 0, !retiredPeerSessions.contains(r.session) else { return }
             if peerSession != 0 && peerSession != r.session {
+                // If the peer restarted its handshake while we were live,
+                // give it a fresh sender identity so queued old DATA cannot
+                // be accepted after the new bidirectional handshake.
+                cancelOutgoing()
+                if ready { session = nonce() }
                 retiredPeerSessions.append(peerSession)
                 if retiredPeerSessions.count > 64 { retiredPeerSessions.removeFirst() }
-                cancelOutgoing()
                 if let rx = incoming { progress(.rx, .reset, rx.id, Int(rx.next), nil) }
                 incoming = nil; completed = nil; rejected.removeAll(); latestIncomingTransfer = 0
                 helloAcknowledged = false; setReady(false)

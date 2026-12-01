@@ -6,7 +6,7 @@ private func wkPipelineExpect(_ value: @autoclosure () throws -> Bool, _ reason:
     if try !value() { throw WKPipelineTestFailure(description: reason) }
 }
 
-private final class WKPipelineMemoryTransport: WKTransport {
+final class WKPipelineMemoryTransport: WKTransport {
     var onReport: (Data) -> Void = { _ in }
     var onConnection: (Bool) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
@@ -18,7 +18,7 @@ private final class WKPipelineMemoryTransport: WKTransport {
 }
 
 // No listener or mount. Publishing a URL does not create/read its file.
-private final class WKPipelineMockPortal: WKFilePortalServing {
+final class WKPipelineMockPortal: WKFilePortalServing {
     struct Entry { let name: String; let size: Int; let hash: String; let url: URL }
     let root: URL
     var offers: [String: Entry] = [:]
@@ -91,6 +91,7 @@ private final class WKPipelineMockPortal: WKFilePortalServing {
     func retire(id: String) { retired.insert(id) }
 }
 
+#if !WK_CROSS_OS_TEST
 private final class WKTestClock { var now: Double = 100 }
 
 private final class WKPipelineCountedIO: WKStreamIO {
@@ -1012,3 +1013,5 @@ enum WKFilePipelineSelfTest {
 
 }
 
+
+#endif

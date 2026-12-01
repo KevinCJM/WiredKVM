@@ -24,7 +24,7 @@ RUST_LIBRARIES = [("transfer-tree", "wiredkvm_transfer_tree"),
 def rust_input_paths():
     tree = ROOT / "native/transfer-tree"
     state = ROOT / "native/clipboard-state"
-    return ([tree / p for p in ["Cargo.toml", "Cargo.lock", "build.rs", "src/lib.rs", "src/dir_list.c",
+    return ([tree / p for p in ["Cargo.toml", "Cargo.lock", "build.rs", "src/lib.rs", "src/manifest.rs", "src/dir_list.c",
                                 "include/transfer_tree.h", "include/module.modulemap"]]
             + [state / p for p in ["Cargo.toml", "Cargo.lock", "src/lib.rs",
                                   "include/clipboard_state.h", "include/module.modulemap"]])

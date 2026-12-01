@@ -37,6 +37,11 @@ typedef struct {
     wk407_control_queue reply, clipboard[2];
     struct { unsigned head, count; wk407_hid_packet item[WK407_HID_SLOTS]; } hid;
     bool online[2], absolute, seen, release_pending;
+#ifdef WK_CH32_CROSS_PLATFORM
+    /* USB2 descriptors are immutable between the first request and bus reset. */
+    uint8_t target_profile, requested_profile;
+    bool descriptors_seen, raw_modifiers, profile_confirmed, target_used;
+#endif
     bool fn_down, fn_eligible; uint32_t fn_press, fn_began;
     uint8_t buttons, modifiers, keys[6];
     uint16_t x, y;
@@ -48,6 +53,11 @@ typedef struct {
 } wk407_bridge;
 
 void wk407_init(wk407_bridge *b);
+#ifdef WK_CH32_CROSS_PLATFORM
+enum { WK407_TARGET_MAC = 1, WK407_TARGET_WINDOWS = 2 };
+void wk407_target_bus_reset(wk407_bridge *b);
+bool wk407_windows_descriptors(wk407_bridge *b);
+#endif
 void wk407_connected(wk407_bridge *b, unsigned port, bool connected, uint32_t now);
 void wk407_tick(wk407_bridge *b, uint32_t now);
 /* Caller bounds a control USB OUT to 64 bytes and calls this on the main loop. */

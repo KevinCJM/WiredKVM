@@ -1,0 +1,15 @@
+[package]
+name = "wiredkvm-windows-cable-loader"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Both loaders compile the identical upload/CRC/retry state machine. Separate
+# manifests keep the Mac's existing offline build free of Windows SDK crates.
+[[bin]]
+name = "wiredkvm-cable-loader"
+path = "../../native/cable-loader/src/main.rs"
+
+[dependencies]
+wiredkvm-cable-image = { path = "../../native/cable-image" }
+wiredkvm-windows-usb = { path = "../usb" }

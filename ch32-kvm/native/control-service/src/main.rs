@@ -1,11 +1,11 @@
 use std::{
     collections::BTreeMap,
-    ffi::CStr,
+    ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::{
-        fd::AsRawFd,
-        unix::fs::{OpenOptionsExt, PermissionsExt},
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt, PermissionsExt}},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -34,6 +34,8 @@ extern "C" {
         parent: *mut i32,
     ) -> i32;
     fn wk_lock(fd: i32) -> i32;
+    fn wk_open_input_status(path: *const std::ffi::c_char) -> i32;
+    fn getuid() -> u32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
 }
@@ -258,6 +260,113 @@ fn processes(c: &Config) -> Result<Vec<(Identity, i32)>> {
     }
     Ok(found)
 }
+
+const UNKNOWN_INPUT: (&str, &str) = ("unknown", "unknown");
+const INPUT_STATUS_LIMIT: usize = 512;
+const INPUT_STATUS_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcessBirth {
+    pid: i32,
+    sec: u64,
+    usec: u64,
+}
+impl ProcessBirth {
+    fn parse(pid: &str, sec: &str, usec: &str) -> Option<Self> {
+        let result = Self { pid: decimal(pid)?, sec: decimal(sec)?, usec: decimal(usec)? };
+        (result.pid > 1 && result.sec > 0 && result.usec < 1_000_000).then_some(result)
+    }
+    fn matches(self, process: &Identity) -> bool {
+        (self.pid, self.sec, self.usec) == (process.pid, process.sec, process.usec)
+    }
+}
+
+fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    text.parse().ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputSample {
+    host: ProcessBirth,
+    capture: ProcessBirth,
+    sequence: u64,
+    states: (&'static str, &'static str),
+}
+impl InputSample {
+    fn parse(text: &str) -> Option<Self> {
+        let fields: Vec<_> = text.strip_suffix('\n')?.split('\t').collect();
+        let ["1", host_pid, host_sec, host_usec, capture_pid, capture_sec, capture_usec,
+            sequence, main, gesture] = fields.as_slice() else { return None; };
+        let sequence = decimal(sequence)?;
+        if sequence == 0 { return None; }
+        let main = ["sleeping", "inactiveSession", "secureInput", "permissionDenied",
+            "disabledTap", "tapUnavailable", "settling", "ready"].into_iter().find(|x| x == main)?;
+        let gesture = ["notRequired", "degraded", "ready"].into_iter().find(|x| x == gesture)?;
+        Some(Self {
+            host: ProcessBirth::parse(host_pid, host_sec, host_usec)?,
+            capture: ProcessBirth::parse(capture_pid, capture_sec, capture_usec)?,
+            sequence,
+            states: (main, gesture),
+        })
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe { wk_open_input_status(path.as_ptr()) };
+        if fd < 0 { return None; }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.uid() != unsafe { getuid() } || metadata.nlink() != 1
+            || metadata.mode() & 0o777 != 0o600 || metadata.len() > INPUT_STATUS_LIMIT as u64
+        { return None; }
+        let mut text = String::new();
+        file.take((INPUT_STATUS_LIMIT + 1) as u64).read_to_string(&mut text).ok()?;
+        if text.len() > INPUT_STATUS_LIMIT { return None; }
+        Self::parse(&text)
+    }
+
+    fn matches_session(
+        &self, c: &Config, members: &[Identity], lookup: impl Fn(i32) -> Option<(Identity, i32)>,
+    ) -> Option<()> {
+        let (host_path, _) = c.portable.as_ref()?;
+        let (host, _) = lookup(self.host.pid)?;
+        let (capture, native_pid) = lookup(self.capture.pid)?;
+        let (native, host_pid) = lookup(native_pid)?;
+        (self.host.matches(&host) && host.path == *host_path && host_pid == host.pid
+            && self.capture.matches(&capture) && capture.path == c.capture
+            && native.path == c.native && [host, native, capture].iter().all(|p| members.contains(p)))
+            .then_some(())
+    }
+}
+
+#[derive(Default)]
+struct InputObservation {
+    last: Option<(InputSample, Instant)>,
+    advanced: bool,
+}
+impl InputObservation {
+    fn observe(&mut self, sample: Option<InputSample>, at: Instant) -> (&'static str, &'static str) {
+        let Some(sample) = sample else { return UNKNOWN_INPUT; };
+        if let Some((previous, progressed)) = self.last {
+            if (sample.host, sample.capture) == (previous.host, previous.capture) {
+                if sample.sequence < previous.sequence { return UNKNOWN_INPUT; }
+                if sample.sequence == previous.sequence {
+                    return if self.advanced && sample == previous && at.duration_since(progressed) < INPUT_STATUS_TTL {
+                        sample.states
+                    } else { UNKNOWN_INPUT };
+                }
+                self.advanced = true;
+                self.last = Some((sample, at));
+                return sample.states;
+            }
+        }
+        self.advanced = false;
+        self.last = Some((sample, at));
+        UNKNOWN_INPUT
+    }
+}
+
 struct Session {
     device: Device,
     members: Vec<Identity>,
@@ -494,7 +603,8 @@ fn start_portable(c:&Config,d:&Device)->Result<Session> {
     let path=c.state.join("control.log");
     if path.exists(){fs::rename(&path,c.state.join("control.log.previous"))?;}
     let log=OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?;
-    let mut child=Command::new(host).args(["--runtime-config",runtime]).stdin(Stdio::null())
+    let mut child=Command::new(host).args(["--runtime-config",runtime])
+        .env("WK_INPUT_STATUS_DIR", &c.state).stdin(Stdio::null())
         .stdout(log.try_clone()?).stderr(log).spawn()?;
     let id=match stamp(child.id() as i32,host){Ok(id)=>id,Err(e)=>{let _=child.kill();let _=child.wait();return Err(e);}};
     let mut s=Session{device:d.clone(),members:vec![id],children:vec![child]};
@@ -502,22 +612,27 @@ fn start_portable(c:&Config,d:&Device)->Result<Session> {
         s.save(c)?;let deadline=Instant::now()+Duration::from_secs(8);
         while Instant::now()<deadline&&!STOP.load(Ordering::Relaxed) {
             if s.children.iter_mut().any(|p|!matches!(p.try_wait(),Ok(None))){return Err("Portable coordinator exited".into());}
-            if tail(&c.state.join("control.log"),16384).lines().any(|l|l=="CH32_INPUT_READY")&&s.healthy(c){return Ok(());}
+            if tail(&c.state.join("control.log"),16384).lines()
+                .any(|line| matches!(line, "CH32_CAPTURE_STARTED" | "CH32_INPUT_READY")) && s.healthy(c) {
+                return Ok(());
+            }
             thread::sleep(Duration::from_millis(100));
         }
-        Err("Portable input capture did not become ready".into())
+        Err("Portable input capture did not start".into())
     })();
     if let Err(e)=result{s.stop(c);return Err(e);}Ok(s)
 }
-fn state(c: &Config, status: &str, detail: &str) {
+fn state(c: &Config, status: &str, detail: &str, input: (&str, &str), log: bool) {
     let message = format!(
-        "time_ms={}\nstatus={}\ndetail={}\n",
+        "time_ms={}\nstatus={}\ndetail={}\ninput_state={}\ngesture_state={}\n",
         now(),
         status,
-        detail.replace(['\n', '\r'], " ")
+        detail.replace(['\n', '\r'], " "),
+        input.0,
+        input.1,
     );
     let _ = atomic_write(&c.state.join("status.txt"), &message);
-    eprintln!("{message}");
+    if log { eprintln!("{message}"); }
 }
 fn run(c: Config) -> Result<()> {
     let lock = OpenOptions::new()
@@ -536,9 +651,12 @@ fn run(c: Config) -> Result<()> {
     c.verify()?;
     let mut session = Session::load(&c)?;
     if session.is_some() {
-        state(&c, "adopted", "Existing authorized runtime retained")
+        state(&c, "adopted", "Existing authorized runtime retained", UNKNOWN_INPUT, true)
     }
-    let mut last = String::new();
+    let mut input_observation = InputObservation::default();
+    let input_status_path = c.state.join("input-status.tsv");
+    let mut last = None;
+    let mut last_write = Instant::now();
     let mut next_start = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
         let inventory = devices();
@@ -562,9 +680,10 @@ fn run(c: Config) -> Result<()> {
                     s.stop(&c)
                 }
                 next_start = Instant::now();
+                input_observation = InputObservation::default();
                 "waiting: previous input session released".into()
             }
-            Action::Keep => "running: keyboard mouse and automatic edge return".into(),
+            Action::Keep => "running: control process active".into(),
             Action::Wait => {
                 if !console {
                     "waiting: user login".into()
@@ -584,7 +703,7 @@ fn run(c: Config) -> Result<()> {
                     Ok(p) if p.is_empty() => match start(&c, &ds[0]) {
                         Ok(s) => {
                             session = Some(s);
-                            "running: input capture ready".into()
+                            "running: control process active".into()
                         }
                         Err(e) => format!("waiting: {e}"),
                     },
@@ -593,24 +712,27 @@ fn run(c: Config) -> Result<()> {
                 }
             }
         };
-        if message != last {
-            state(
-                &c,
-                if session.is_some() {
-                    "running"
-                } else {
-                    "waiting"
-                },
-                &message,
-            );
-            last = message;
+        let status = if session.is_some() { "running" } else { "waiting" };
+        let sample = session.as_ref().and_then(|s| {
+            c.portable.as_ref()?;
+            let sample = InputSample::read(&input_status_path)?;
+            sample.matches_session(&c, &s.members, identity)?;
+            Some(sample)
+        });
+        let input = input_observation.observe(sample, Instant::now());
+        let current = (status, message, input);
+        let changed = last.as_ref() != Some(&current);
+        if changed || (input != UNKNOWN_INPUT && last_write.elapsed() >= Duration::from_secs(1)) {
+            state(&c, status, &current.1, input, changed);
+            last = Some(current);
+            last_write = Instant::now();
         }
         thread::sleep(Duration::from_millis(500));
     }
     if let Some(mut s) = session {
         s.stop(&c)
     }
-    state(&c, "stopped", "Input released");
+    state(&c, "stopped", "Input released", UNKNOWN_INPUT, true);
     Ok(())
 }
 fn main() -> Result<()> {
@@ -688,6 +810,62 @@ mod platform_tests {
         let start = Instant::now();
         assert!(bounded(&c, "/bin/sleep", &["10"], 1).is_err());
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    #[test]
+    fn input_status_expires_and_needs_a_new_sample_after_adoption() {
+        let at = Instant::now();
+        let mut sample = InputSample::parse("1\t12\t34\t56\t78\t90\t12\t7\tready\tdegraded\n").unwrap();
+        let mut observation = InputObservation::default();
+        assert_eq!(observation.observe(Some(sample), at), UNKNOWN_INPUT);
+        assert_eq!(observation.observe(Some(sample), at + Duration::from_secs(1)), UNKNOWN_INPUT);
+        sample.sequence += 1;
+        sample.states.0 = "secureInput";
+        assert_eq!(observation.observe(Some(sample), at + Duration::from_secs(2)), ("secureInput", "degraded"));
+        assert_eq!(observation.observe(Some(sample), at + Duration::from_secs(5)), UNKNOWN_INPUT);
+        let older = InputSample { sequence: sample.sequence - 1, states: ("ready", "ready"), ..sample };
+        assert_eq!(observation.observe(Some(older), at + Duration::from_secs(5)), UNKNOWN_INPUT);
+        sample.sequence += 1;
+        sample.states = ("ready", "ready");
+        assert_eq!(observation.observe(Some(sample), at + Duration::from_secs(6)), ("ready", "ready"));
+        sample.capture.sec += 1;
+        assert_eq!(observation.observe(Some(sample), at + Duration::from_secs(7)), UNKNOWN_INPUT);
+    }
+    #[test]
+    fn input_status_rejects_untrusted_records_and_wrong_process_lineage() {
+        let mut c = config("input-status");
+        c.portable = Some(("/bin/cat".into(), "/tmp/runtime.json".into()));
+        let host = Identity { pid: 12, sec: 34, usec: 56, path: "/bin/cat".into() };
+        let native = Identity { pid: 13, sec: 35, usec: 0, path: c.native.clone() };
+        let capture = Identity { pid: 78, sec: 90, usec: 12, path: c.capture.clone() };
+        let members = [host.clone(), native.clone(), capture.clone()];
+        let row = "1\t12\t34\t56\t78\t90\t12\t7\tready\tdegraded\n";
+        let sample = InputSample::parse(row).unwrap();
+        let lookup = |pid| match pid {
+            12 => Some((host.clone(), 1)),
+            13 => Some((native.clone(), 12)),
+            78 => Some((capture.clone(), 13)),
+            _ => None,
+        };
+        assert!(sample.matches_session(&c, &members, lookup).is_some());
+        assert!(sample.matches_session(&c, &members[..2], lookup).is_none());
+        assert!(sample.matches_session(&c, &members, |pid| {
+            if pid == 13 { Some((native.clone(), 1)) } else { lookup(pid) }
+        }).is_none());
+        assert!(sample.matches_session(&c, &members, |pid| {
+            if pid == 78 { Some((Identity { sec: 91, ..capture.clone() }, 13)) } else { lookup(pid) }
+        }).is_none());
+        for malformed in [row.trim_end().into(), row.replace("ready", "private text"),
+            row.replace("\t7\t", "\t+7\t"), row.replace("\t7\t", "\t0\t"), row.repeat(2)] {
+            assert!(InputSample::parse(&malformed).is_none());
+        }
+        let path = c.state.join("input-status.tsv");
+        atomic_write(&path, row).unwrap();
+        assert_eq!(InputSample::read(&path), Some(sample));
+        let alias = c.state.join("alias.tsv");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(InputSample::read(&alias).is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(InputSample::read(&path).is_none());
     }
     #[test]
     fn lock_is_single_instance() {

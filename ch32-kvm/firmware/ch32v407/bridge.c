@@ -30,12 +30,16 @@ static void fn_report(wk407_bridge *b,uint8_t phase) {
 }
 static void keyboard(wk407_bridge *b) {
     bool down=(b->modifiers&16)!=0;
+    uint8_t hid_modifiers=(uint8_t)(b->modifiers&15);
+#ifdef WK_CH32_CROSS_PLATFORM
+    if(b->raw_modifiers){down=false;hid_modifiers=b->modifiers;}
+#endif
     if(down&&!b->fn_down){b->fn_press++;if(!b->fn_press)b->fn_press++;b->fn_began=b->last_input_ms;b->fn_eligible=true;}
-    if((b->modifiers&15)||memcmp(b->keys,"\0\0\0\0\0\0",6))b->fn_eligible=false;
+    if(hid_modifiers||memcmp(b->keys,"\0\0\0\0\0\0",6))b->fn_eligible=false;
     if(down!=b->fn_down)fn_report(b,down?1:2);
     b->fn_down=down;
-    uint8_t p[9]={1,(uint8_t)(b->modifiers&15),0};memcpy(p+3,b->keys,6);report(b,1,p,9);
-    const uint8_t globe[3]={4,(b->modifiers&16)?0x9d:0,(b->modifiers&16)?2:0};report(b,1,globe,3);
+    uint8_t p[9]={1,hid_modifiers,0};memcpy(p+3,b->keys,6);report(b,1,p,9);
+    const uint8_t globe[3]={4,down?0x9d:0,down?2:0};report(b,1,globe,3);
 }
 static void pointer(wk407_bridge *b, int dx, int dy, int wheel, int pan) {
     if(b->buttons||wheel||pan)b->fn_eligible=false;
@@ -55,9 +59,39 @@ static void release(wk407_bridge *b) {
     if(b->online[1]&&b->release_pending){keyboard(b);b->absolute=true;pointer(b,0,0,0,0);b->absolute=false;pointer(b,0,0,0,0);b->release_pending=false;}
     b->absolute=false;b->seen=false;
 }
-void wk407_init(wk407_bridge *b) { memset(b,0,sizeof(*b));b->epoch=1; }
+void wk407_init(wk407_bridge *b) {
+    memset(b,0,sizeof(*b));b->epoch=1;
+#ifdef WK_CH32_CROSS_PLATFORM
+    b->target_profile=b->requested_profile=WK407_TARGET_MAC;
+#endif
+}
+#ifdef WK_CH32_CROSS_PLATFORM
+/* Called by the USB2 bus reset path, never on polling/suspend/resume. */
+void wk407_target_bus_reset(wk407_bridge *b) {
+    if(b->target_profile!=b->requested_profile)b->profile_confirmed=false;
+    b->target_profile=b->requested_profile;
+    b->descriptors_seen=false;b->target_used=false;
+}
+bool wk407_windows_descriptors(wk407_bridge *b) {
+    b->descriptors_seen=true;
+    return b->target_profile==WK407_TARGET_WINDOWS;
+}
+static bool select_profile(wk407_bridge *b,uint8_t profile) {
+    if(profile!=b->target_profile && (b->buttons||b->modifiers||
+         memcmp(b->keys,"\0\0\0\0\0\0",sizeof(b->keys))))return false;
+    b->requested_profile=profile;
+    if(!b->descriptors_seen)b->target_profile=profile;
+    b->profile_confirmed=b->target_profile==profile;
+    return b->profile_confirmed;
+}
+#endif
 void wk407_connected(wk407_bridge *b,unsigned port,bool connected,uint32_t now) {
     if(port>1)return;
+#ifdef WK_CH32_CROSS_PLATFORM
+    if(!connected&&port==0){
+        b->profile_confirmed=false;b->requested_profile=b->target_profile;
+    }
+#endif
     b->online[port]=connected;b->epoch++;b->last_input_ms=now;
     for(unsigned i=0;i<2;i++){b->bulk[i].head=b->bulk[i].count=0;b->clipboard[i].head=b->clipboard[i].count=0;}
     memset(b->stream_session,0,sizeof(b->stream_session));memset(b->stream_generation,0,sizeof(b->stream_generation));
@@ -75,6 +109,14 @@ static void event(wk407_bridge *b,const wk_event_t *e,uint32_t now) {
     bool idempotent=e->kind==WK_EVENT_PING||e->kind==WK_EVENT_CLIENT_STATUS||e->kind==WK_EVENT_ABSOLUTE_CAPABILITY||e->kind==WK_EVENT_RELEASE;
     bool same=b->seen&&e->seq==b->previous.seq&&e->kind==b->previous.kind&&e->a==b->previous.a&&e->b==b->previous.b;
     bool ok=b->online[1];
+#ifdef WK_CH32_CROSS_PLATFORM
+    if(e->kind==WK_EVENT_TARGET_PROFILE) {
+        ok=select_profile(b,(uint8_t)e->a);
+        goto reply;
+    }
+    if(e->kind!=WK_EVENT_RELEASE&&b->target_profile!=b->requested_profile)ok=false;
+    if(e->kind==WK_EVENT_HID_MODIFIERS&&!b->profile_confirmed)ok=false;
+#endif
     b->last_input_ms=now;
     if(e->kind==WK_EVENT_PING||e->kind==WK_EVENT_ABSOLUTE_CAPABILITY)ok=true;
     if(ok && (!same||idempotent)) {
@@ -90,8 +132,15 @@ static void event(wk407_bridge *b,const wk_event_t *e,uint32_t now) {
         }
         case WK_EVENT_BUTTONS:b->buttons=(uint8_t)e->a;pointer(b,0,0,0,0);break;
         case WK_EVENT_WHEEL:pointer(b,0,0,e->a,e->b);break;
-        case WK_EVENT_KEYBOARD:b->modifiers=(uint8_t)e->a;memset(b->keys,0,6);b->keys[0]=(uint8_t)e->b;keyboard(b);break;
-        case WK_EVENT_MODIFIERS:b->modifiers=(uint8_t)e->a;keyboard(b);break;
+        case WK_EVENT_KEYBOARD:
+            memset(b->keys,0,6);b->keys[0]=(uint8_t)e->b;
+            /* fall through */
+        case WK_EVENT_MODIFIERS:
+#ifdef WK_CH32_CROSS_PLATFORM
+        case WK_EVENT_HID_MODIFIERS:
+            b->raw_modifiers=e->kind==WK_EVENT_HID_MODIFIERS;
+#endif
+            b->modifiers=(uint8_t)e->a;keyboard(b);break;
         case WK_EVENT_KEY_TRANSITION: {
             int held=-1,empty=-1;for(int i=0;i<6;i++){if(b->keys[i]==e->a)held=i;if(!b->keys[i])empty=i;}
             if(e->b==0 && held>=0){b->keys[held]=0;keyboard(b);}
@@ -103,7 +152,13 @@ static void event(wk407_bridge *b,const wk_event_t *e,uint32_t now) {
         default:break;
         }
         b->seen=ok;if(ok)b->previous=*e;
+#ifdef WK_CH32_CROSS_PLATFORM
+        if(ok&&!idempotent)b->target_used=true;
+#endif
     }
+#ifdef WK_CH32_CROSS_PLATFORM
+reply: ;
+#endif
     char out[12], digits[5];size_t n=ok?4:5,count=0;unsigned seq=e->seq;
     memcpy(out,ok?"ACK,":"WAIT,",n);
     do { digits[count++]=(char)('0'+seq%10);seq/=10; } while(seq);

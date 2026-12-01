@@ -204,7 +204,24 @@ def bulk_profile_overlay(main):
               'else if(diagnostic){uint8_t record[512];size_t n=wk_bulk_profile_line(diagnostic,diagnostic_size,record,sizeof(record),SystemCoreClock/8,now);\n            if(n)send(0,2,7,record,(unsigned)n);}')
     return main
 
-def generate(out,pointer_collections=False,absolute_no_preferred=False,absolute_mouse_logical=False,single_port_probe=False,live_touch=False,native_format=False,ram_setup=False,bulk_batch=False,bulk_profile=False,bulk_continuous_out=False,bulk_probe=False,bulk_probe_large_in=False):
+def cross_platform_overlay(main,descriptors):
+    main=once(main,"void wk407_reset_begin(unsigned p){",
+              "void wk407_reset_begin(unsigned p){\n    if(p==1)wk407_target_bus_reset(&bridge);")
+    main=once(main,"static void service(void) {",'#include "target_attach.h"\nstatic void service(void) {')
+    main=once(main,"wk407_tick(&bridge,now);","wk407_tick(&bridge,now);service_target_attach(now);")
+    main=once(main,"usbd_endp_open(h,0x87,0,64);",
+              "if(bridge.target_profile==WK407_TARGET_MAC)usbd_endp_open(h,0x87,0,64);")
+    for fn in ["wkmt2_profile_setup(r,buf,size)","wkmt2_profile_data(r,buf,size)"]:
+        main=once(main,"return "+fn+";","return bridge.target_profile==WK407_TARGET_MAC?"+fn+":USB_RST_FAILED;")
+    main=once(main,"if(bridge.online[1]&&!busy[1][7]&&now-touch_at>=4)",
+              "if(bridge.target_profile==WK407_TARGET_MAC&&bridge.online[1]&&!busy[1][7]&&now-touch_at>=4)")
+    descriptors=("#define wk407_descriptor wk407_mac_descriptor\n"
+                 "#define wk407_hid_descriptor wk407_mac_hid_descriptor\n"+descriptors+
+                 '\n#include "target_descriptors.h"\n')
+    return main,descriptors
+
+def generate(out,pointer_collections=False,absolute_no_preferred=False,absolute_mouse_logical=False,single_port_probe=False,live_touch=False,native_format=False,ram_setup=False,bulk_batch=False,bulk_profile=False,bulk_continuous_out=False,bulk_probe=False,bulk_probe_large_in=False,cross_platform=False):
+    if cross_platform and not ram_setup:raise ValueError("cross-platform requires the retained native/PSRAM profile")
     if bulk_probe_large_in and not bulk_probe:raise ValueError('Large diagnostic IN requires explicit Bulk probe')
     if bulk_probe and not bulk_continuous_out:raise ValueError('Bulk probe requires the retained continuous-OUT/RAM/native profile')
     if bulk_profile and not (bulk_batch and native_format):raise ValueError("Bulk profiling requires the native live-touch/bulk-batch profile")
@@ -268,6 +285,11 @@ def generate(out,pointer_collections=False,absolute_no_preferred=False,absolute_
         main=once(main,'if(online!=bridge.online[p]) {','if(online!=bridge.online[p]) {\n            if(!online)wk_probe_reset(p);')
     out.mkdir(exist_ok=False)
     (out/"generated").mkdir();(out/"obj").mkdir()
+    if cross_platform:
+        main,descriptors=cross_platform_overlay(main,descriptors)
+        (out/"generated/windows_descriptors.c").write_text(
+            "#define wk407_descriptor wk407_windows_descriptor\n"
+            "#define wk407_hid_descriptor wk407_windows_hid_descriptor\n"+descriptor_path.read_text())
     (out/"generated/main.c").write_text(main);(out/"generated/descriptors.c").write_text(descriptors)
     manifest={"experiment_only":True,"device_access":False,"target_identity":"05ac:0265 research only; no commercial identity authorization", "host_identity":"1a86:4070 unchanged", "added_interface":6,"added_endpoint":"0x87 interrupt IN 64 bytes 1ms", "retained_interfaces":[0,1,2,3,4,5],"stage":"enumeration and Feature handshake; no live touch ingress", "production_inputs":{str(p.relative_to(ROOT)):sha(p) for p in [main_path,descriptor_path]},"limits":["Apple driver composite-layout binding unverified","Target vendor-HID discovery requires experimental Apple identity support","External NOR absent on Petros: MSC no-medium adapter","No actuator interface in stage 1","No board access or flash performed"]}
     # Queue layout changes object/DMA addresses even when bridge.c is unchanged.
@@ -305,6 +327,11 @@ def generate(out,pointer_collections=False,absolute_no_preferred=False,absolute_
     manifest["wire_protocol_version"]=2 if native_format else 1
     if live_touch:manifest.update(target_bcd_device="0x026d",stage="live touch candidate; NOT physically accepted",deployable=False,readiness="OFFLINE_CANDIDATE_ONLY",limits=["Experimental Apple identity", "Touch geometry and gestures not physically verified", "No target clipboard access or runtime"])
     if ram_setup:manifest.update(target_bcd_device="0x026e",stage="native-v2 input plus volatile readonly program image; NOT physically accepted",limits=["Experimental Apple identity", "PSRAM initialization and physical input under program upload unverified", "Program runs on target CPU only after user opens it; no installation or persistence"])
+    if cross_platform:
+        manifest["cross_platform"]=True
+        manifest["windows_target"]={"id":"1a86:4071","interfaces":6,"mode":"O,2,0","physical_acceptance":False}
+        for name in ("target_descriptors.h","target_attach.h"):
+            src=ROOT/"firmware/ch32v407"/name;manifest["production_inputs"][str(src.relative_to(ROOT))]=sha(src)
     (out/"profile.json").write_text(json.dumps(manifest,indent=2)+"\n")
     return manifest
 
@@ -351,9 +378,11 @@ def build(out,sdk,prefix,manifest):
         sources.remove(ROOT/"firmware/ch32v467_petros/setup_flash_none.c")
         sources.extend([ROOT/"firmware/ch32v467_petros/setup_ram.c",sdk/"EVT/EXAM/SRC/Peripheral/src/ch32v4x7_psram.c",sdk/"EVT/EXAM/SRC/Peripheral/src/ch32v4x7_pwr.c"])
         includes.append(ROOT/"firmware/ch32v467_petros")
+    if manifest.get("cross_platform"):sources.append(out/"generated/windows_descriptors.c")
     objects=[]
     for i,source in enumerate(sources):
         obj=out/"obj"/(str(i)+"-"+source.name+".o");args=[gcc,*FLAGS]+(["-DWKMT2_LIVE"] if manifest.get("live_touch") else [])+(["-DWKMT2_NATIVE"] if manifest.get("native_format") else [])
+        if manifest.get("cross_platform"):args.append("-DWK_CH32_CROSS_PLATFORM")
         if source.name=="alignment_safe_libc.c":args +=["-fno-builtin","-fno-tree-loop-distribute-patterns"]
         for include in includes:args +=["-I",include]
         run([*args,"-c",source,"-o",obj],out,log);objects.append(obj)
@@ -393,6 +422,7 @@ def main():
     parser.add_argument("--bulk-continuous-out",action="store_true",help="experimental one-packet file OUT continuation; requires RAM setup, bulk batch and profile")
     parser.add_argument('--bulk-probe',action='store_true',help='explicit memory-only CDC link and bridge diagnostic; requires continuous OUT')
     parser.add_argument('--bulk-probe-large-in',action='store_true',help='opt-in 6 KiB memory-only IN DMA; ordinary file and input endpoints unchanged')
+    parser.add_argument('--cross-platform',action='store_true',help='select macOS or Windows USB2 HID without changing USB1')
     args=parser.parse_args();out=args.output
     if args.absolute_no_preferred and not args.pointer_collections:parser.error("--absolute-no-preferred requires --pointer-collections")
     if args.absolute_mouse_logical and not args.pointer_collections:parser.error("--absolute-mouse-logical requires --pointer-collections")
@@ -403,7 +433,7 @@ def main():
     out=out.parent.resolve(strict=True)/out.name
     if out.exists() or out.is_symlink():raise SystemExit("Output must be new; no overwrite/cleanup")
     if not out.is_relative_to(HERE):raise SystemExit("Output must be inside experiments/mt2-petros-profile")
-    manifest=generate(out,args.pointer_collections,args.absolute_no_preferred,args.absolute_mouse_logical,args.single_port_probe,args.live_touch,args.native_format,args.ram_setup,args.bulk_batch,args.bulk_profile,args.bulk_continuous_out,args.bulk_probe,args.bulk_probe_large_in)
+    manifest=generate(out,args.pointer_collections,args.absolute_no_preferred,args.absolute_mouse_logical,args.single_port_probe,args.live_touch,args.native_format,args.ram_setup,args.bulk_batch,args.bulk_profile,args.bulk_continuous_out,args.bulk_probe,args.bulk_probe_large_in,args.cross_platform)
     if args.build:
         if not args.sdk or not args.gcc_prefix:raise SystemExit("--build needs explicit patched SDK and GCC prefix")
         build(out,args.sdk.resolve(strict=True),args.gcc_prefix,manifest)

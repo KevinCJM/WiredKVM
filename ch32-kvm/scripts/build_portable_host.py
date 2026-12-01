@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import zipfile
 
 from build_portable_companion import SOURCES, ROOT, RUST_LIBRARIES, rust_input_paths
 
@@ -26,6 +27,7 @@ def main():
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--media-companion-build',type=Path,
         help='explicit older target artifact, when only the Book companion is updated')
+    parser.add_argument('--windows-companion', type=Path, help='also package this x64 target EXE in a separate read-only FAT image')
     parser.add_argument('--probe-media',action='store_true',help='temporary memory-only benchmark image; retain input and release file CDC after upload')
     parser.add_argument('--module-cache',type=Path,help='explicit shared Swift cache below project/build')
     args=parser.parse_args();out=args.output.resolve()
@@ -85,11 +87,35 @@ def main():
     run(['/usr/bin/codesign','--force','--sign','-','--identifier','com.wiredkvm.ch32.portable-host',host])
     config={'native':str(native),'companion':str(relay),'capture':str(args.capture.resolve()),
             'touch':str(args.touch.resolve()),'loader':str(loader),'asset':str(asset)}
+    if args.windows_companion:
+        if args.probe_media:
+            raise ValueError('cross-platform program disk requires the normal runtime')
+        from build_windows_portable_media import filesystem
+        from pack_dual_setup import pack
+        windows_asset=out/'windows-cable-program.bin'
+        windows_asset.write_bytes(pack(filesystem(args.windows_companion.read_bytes())))
+        config['windowsAsset']=str(windows_asset)
     config['hashes']={p:sha(Path(p)) for p in config.values()}
     if args.probe_media:config['diagnosticOnly']=True
     (out/'runtime.json').write_text(json.dumps(config,ensure_ascii=False,indent=2)+'\n')
     for path,digest in source_hashes.items():
         if sha(ROOT/path)!=digest:raise ValueError('source changed during build: '+path)
+    if args.windows_companion:
+        names = {'native':'wiredkvm-native','capture':'macos-capture','companion':'wiredkvm-companion',
+                 'touch':'wk-host-touch-observer','loader':'wiredkvm-cable-loader',
+                 'asset':'mac-cable-program.bin','windowsAsset':'windows-cable-program.bin'}
+        packaged = dict(names)
+        packaged['hashes'] = {name: config['hashes'][config[key]] for key, name in names.items()}
+        prefix = 'WiredKVM-Mac/'
+        with zipfile.ZipFile(out/('WiredKVM-Mac-'+platform.machine()+'.zip'), 'x', zipfile.ZIP_DEFLATED) as z:
+            for key, name in names.items():
+                z.write(config[key], prefix+name)
+            z.write(host, prefix+host.name)
+            z.writestr(prefix+'runtime.json', json.dumps(packaged, indent=2)+'\n')
+            launcher = zipfile.ZipInfo(prefix+'WiredKVM.command')
+            launcher.create_system = 3
+            launcher.external_attr = 0o100755 << 16
+            z.writestr(launcher, '#!/bin/sh\nset -eu\ncd -- "$(dirname -- "$0")"\nexec ./wiredkvm-ch32-host --watch-runtime "$PWD/runtime.json"\n')
     manifest={'host':str(host),'hostSHA256':sha(host),'runtime':config,'launched':False,'autostartChanged':False,
               'inputFirst':True,'programUploadUsesSeparateCDC':True,'moduleCache':str(cache),'streamProfile':companion.get('streamProfile',False),
               'targetArtifact':str(target_binary),'targetArtifactSHA256':target['sha256'],
