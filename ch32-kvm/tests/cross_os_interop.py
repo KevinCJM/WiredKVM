@@ -2,6 +2,7 @@
 """Build and run Swift WKCompanion <-> Rust Windows Engine in isolation on macOS."""
 
 import argparse
+import os
 import platform
 import subprocess
 from pathlib import Path
@@ -11,7 +12,7 @@ OUT = ROOT / "build" / "cross-os-interop"
 
 
 def run(*argv):
-    subprocess.run(list(map(str, argv)), cwd=ROOT, check=True)
+    subprocess.run(list(map(str, argv)), cwd=ROOT, env={**os.environ,"MACOSX_DEPLOYMENT_TARGET":"13.0"}, check=True)
 
 
 def main():
