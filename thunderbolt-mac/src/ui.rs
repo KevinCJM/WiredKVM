@@ -17,11 +17,15 @@ pub fn emit(value: Value) {
 pub fn status(s: impl AsRef<str>) {
     emit(json!({"event":"status","text":s.as_ref()}))
 }
+pub fn desktop_gestures(text: Option<&str>) {
+    emit(json!({"event":"desktopGestures","text":text}))
+}
 type Pending = Option<(String, mpsc::SyncSender<bool>)>;
 #[derive(Default)]
 pub struct Ui {
     pending: Mutex<Pending>,
     pub installer: AtomicBool,
+    pub awaiting_first_peer: AtomicBool,
 }
 impl Ui {
     pub fn start() -> Arc<Self> {

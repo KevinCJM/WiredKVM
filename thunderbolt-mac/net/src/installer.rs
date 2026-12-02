@@ -14,23 +14,35 @@ pub fn serve_installer(
     listener: &TcpListener,
     file: &Path,
     stop: &AtomicBool,
+    repeat_downloads: bool,
 ) -> io::Result<()> {
     if listener.local_addr()?.ip() != link.ip {
         return Err(invalid("installer listener is on a different interface"));
     }
+    listener.set_nonblocking(true)?;
+    serve_requests(|| link.accept(listener), file, stop, repeat_downloads)
+}
+
+fn serve_requests(
+    accept: impl Fn() -> io::Result<TcpStream>,
+    file: &Path,
+    stop: &AtomicBool,
+    repeat_downloads: bool,
+) -> io::Result<()> {
     let mut artifact = File::open(file)?;
     let meta = artifact.metadata()?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(invalid("invalid installer artifact"));
     }
-    listener.set_nonblocking(true)?;
     while !stop.load(Ordering::Acquire) {
-        match link.accept(listener) {
+        match accept() {
             Ok(mut stream) => {
                 stream.set_nonblocking(false)?;
                 artifact.seek(SeekFrom::Start(0))?;
                 // A broken client must not terminate the server.
-                if respond(&mut stream, &mut artifact, meta.len(), stop).unwrap_or(false) {
+                if respond(&mut stream, &mut artifact, meta.len(), stop).unwrap_or(false)
+                    && !repeat_downloads
+                {
                     return Ok(());
                 }
             }
@@ -106,6 +118,49 @@ fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_pairing_serves_head_and_repeated_gets_on_one_listener() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let data = std::fs::read(&fixture).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let server = scope
+                .spawn(|| serve_requests(|| listener.accept().map(|p| p.0), &fixture, &stop, true));
+            // Always stop the worker if an assertion fails, so a regression cannot hang this test.
+            struct StopOnDrop<'a>(&'a AtomicBool);
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let shutdown = StopOnDrop(&stop);
+            for method in ["HEAD", "GET", "GET"] {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                write!(
+                    stream,
+                    "{method} /installer.pkg HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                )
+                .unwrap();
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+                let off = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                assert_eq!(
+                    &response[off..],
+                    if method == "HEAD" { &[][..] } else { &data[..] }
+                );
+            }
+            drop(shutdown);
+            server.join().unwrap().unwrap();
+        });
+    }
+
     #[test]
     fn server_only_delivers_selected_artifact() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");

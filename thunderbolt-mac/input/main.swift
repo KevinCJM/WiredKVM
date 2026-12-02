@@ -31,6 +31,57 @@ private struct PasteTarget {
     }
 }
 
+enum PasteKeyboard { case local, forwarded }
+
+// The helper runs behind the user's foreground app. Disassociating alone
+// does not guarantee WindowServer will keep the Book pointer stationary.
+final class BookCursor {
+    private(set) var anchor: CGPoint?
+    var associate: (boolean_t) -> CGError = CGAssociateMouseAndMouseCursorPosition
+    var warp: (CGPoint) -> CGError = CGWarpMouseCursorPosition
+    var hide: () -> (() -> Void) = {
+        let displayHidden = CGDisplayHideCursor(kCGNullDirectDisplay) == .success
+        NSCursor.hide()
+        return {
+            NSCursor.unhide()
+            if displayHidden { _ = CGDisplayShowCursor(kCGNullDirectDisplay) }
+        }
+    }
+    private var show: (() -> Void)?
+
+    func pin(on desktop: Desktop, y: Double) -> Bool {
+        var target = desktop.point(left: false, y: y)
+        let edge = desktop.edge(left: false)
+        target.x = max(edge.minX, edge.maxX - 16)
+        target.y = target.y.rounded()
+        if target == anchor { return true }
+        guard warp(target) == .success else { return false }
+        anchor = target
+        return true
+    }
+
+    func acquire(on desktop: Desktop, y: Double) -> Bool {
+        guard anchor == nil, associate(0) == .success else { return false }
+        guard pin(on: desktop, y: y) else { _ = associate(1); return false }
+        show = hide()
+        return true
+    }
+
+    func hold(at location: CGPoint) -> Bool {
+        guard let anchor else { return false }
+        if abs(location.x - anchor.x) <= 0.5 && abs(location.y - anchor.y) <= 0.5 { return true }
+        return warp(anchor) == .success
+    }
+
+    func release(at point: CGPoint) {
+        guard anchor != nil else { return }
+        anchor = nil
+        _ = associate(1)
+        _ = warp(point)
+        show?(); show = nil
+    }
+}
+
 final class Adapter {
     let book: Bool, side: String
     let injector = Injector()
@@ -44,26 +95,68 @@ final class Adapter {
         return CGEvent.tapIsEnabled(tap: gestureTap)
     }
     var sleeping = false, inactive = false, locked = false
-    var cursorDetached = false, cursorHidden = false, yAtEntry = 0.5
-    var localKeys = Set<Int>(), withheldV = false
+    var wakeCapable = false
+    let lockSource = BookLockPointer()
+    let lockReceiver = LockPointerReceiver()
+    let edgeWakeIntent = EdgeWakeIntent()
+    private var nextPointerWakeCheck = 0.0
+    private let pointerWakeInterval = 2.5
+    private var nextEdgeWake = 0.0
+    private let displayWake = DisplayWake()
+    var readDisplaySleep: () -> Bool? = DisplayWake.screensSleeping
+    var wakeScreen: (() -> Void)?
+    var wakeClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var screensAsleep: Bool?
+    private var wakeRequestedAt: TimeInterval?
+    private var awakeSamples = 0
+    private var needsEntryWarp = false
+    let bookCursor = BookCursor()
+    var yAtEntry = 0.5
+    var localKeys = Set<Int>()
+    var withheldPaste = Set<PasteKeyboard>()
     var consumedEscape = false
     private var pending: PasteTarget?
     private var selection: (revision: Int, time: Double)?
     var sources = [DispatchSourceSignal]()
     var tokenObservers = [NSObjectProtocol]()
     var lastReady = "", stopping = false
+    private var leftDesktopActions: UInt64 = 0, rightDesktopActions: UInt64 = 0
+    private var desktopGesture: Row?
     var writer: (Row) -> Void = { _ in }
     var pasteboardRevision: () -> Int = { NSPasteboard.general.changeCount }
     var healthy: Bool { reason == "ok" }
+    var lockPointerRuntimeAllowed: Bool {
+        !book && !sleeping && screensAsleep != true && !stopping && !stoppedByUser &&
+            (reason == "session-inactive" || reason == "secure-input")
+    }
     var touch: TouchStream { TouchStream.shared }
     init(_ side: String) { self.side = side; book = side == "book" }
 
-    func ready() {
-        let gesture = book ? (gestureAvailable ? touch.status : "gesture-tap-unavailable") : "shortcuts"
-        let snapshot = reason + "/" + gesture
-        if lastReady != snapshot {
-            lastReady = snapshot; writer(["kind":"ready", "role":side, "ready":healthy, "reason":reason, "gesture":gesture])
+    func ready(force: Bool = false) {
+        let gesture = book ? (gestureAvailable ? touch.status : "gesture-tap-unavailable") : injector.gestureStatus
+        let canWake = !book && !sleeping
+        let consoleLocked = !book && !sleeping && !stopping &&
+            (reason == "session-inactive" || reason == "secure-input") && lockReceiver.lockedConsole()
+        let canMoveLocked = consoleLocked && lockPointerRuntimeAllowed && lockReceiver.authorized()
+        if !book && !canMoveLocked { lockReceiver.revoke(write: writer) }
+        let snapshot = "\(reason)/\(gesture)/\(canWake)/\(canMoveLocked)/\(consoleLocked)"
+        if force || lastReady != snapshot {
+            var report: Row = ["kind":"ready", "role":side, "ready":healthy, "reason":reason, "gesture":gesture, "wakeDisplay":canWake]
+            if consoleLocked { report["consoleLocked"] = true }
+            if canMoveLocked { report["lockPointer"] = true }
+            if let desktopGesture { report["desktopGesture"] = desktopGesture }
+            lastReady = snapshot; writer(report)
         }
+    }
+
+    private func reportDesktopGesture(_ action: String, result: String) {
+        switch action {
+        case "spaceLeft": leftDesktopActions += 1
+        case "spaceRight": rightDesktopActions += 1
+        default: return
+        }
+        desktopGesture = ["action":action, "result":result, "left":leftDesktopActions, "right":rightDesktopActions]
+        ready(force: true)
     }
 
     func foregroundSession() -> Bool {
@@ -89,8 +182,8 @@ final class Adapter {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now >= nextTapAttempt {
                     nextTapAttempt = now + 2
-                    if let tap, !mainOk { CGEvent.tapEnable(tap: tap, enable: true) }
-                    if let gestureTap, needGesture { CGEvent.tapEnable(tap: gestureTap, enable: true) }
+                    if !mainOk { tap = reenableTap(tap) }
+                    if needGesture { gestureTap = reenableTap(gestureTap) }
                     if tap == nil || (needGesture && gestureTap == nil) { installTap() }
                 }
             }
@@ -98,21 +191,27 @@ final class Adapter {
             else { reason = "event-tap-unavailable" }
         } else { reason = "session-inactive" }
         if !healthy {
+            edgeWakeIntent.cancel()
+            finishBookLockPointer()
             relinquish(y: yAtEntry); cancelPending(); localKeys.removeAll(); edgeArmed = false
+        }
+        if lockSource.expired(at: wakeClock()) { finishBookLockPointer() }
+        if book { continueEdgeWake() }
+        if book && remote && online && healthy && gestureAvailable && touch.status == "idle" {
+            touch.enable()
         }
         ready()
     }
 
     func postInput(_ row: Row) { writer(["kind":"input", "event":row]) }
 
-    func armBook(_ p: CGPoint) -> Bool {
+    func armBook(_ p: CGPoint, on desktop: Desktop = Desktop()) -> Bool {
         guard book, online, healthy, !remote, edgeArmed else { return false }
-        injector.desktop = Desktop(); yAtEntry = injector.desktop.fraction(p, left: false)
-        guard CGAssociateMouseAndMouseCursorPosition(0) == .success else { return false }
-        cursorDetached = true
-        cursorHidden = CGDisplayHideCursor(kCGNullDirectDisplay) == .success
-        if !cursorHidden { NSCursor.hide() }
+        injector.desktop = desktop; yAtEntry = desktop.fraction(p, left: false)
+        guard bookCursor.acquire(on: desktop, y: yAtEntry) else { return false }
         cancelPending(); remote = true; edgeArmed = false
+        // The focus message itself requests display wake on the mini.
+        nextPointerWakeCheck = wakeClock() + pointerWakeInterval
         writer(["kind":"focus", "remote":true, "y":yAtEntry])
         if gestureAvailable {
             DispatchQueue.main.async { [weak self] in
@@ -123,17 +222,36 @@ final class Adapter {
     }
 
     func dropFocus(y: Double) {
+        needsEntryWarp = false
+        wakeRequestedAt = nil
+        awakeSamples = 0
         guard remote else { return }
-        remote = false; cancelPending(); withheldV = false; edgeArmed = false
+        remote = false; cancelPending(); withheldPaste.remove(.forwarded); edgeArmed = false
         injector.release()
         if book {
-            if cursorDetached { _ = CGAssociateMouseAndMouseCursorPosition(1); cursorDetached = false }
-            if cursorHidden { _ = CGDisplayShowCursor(kCGNullDirectDisplay); cursorHidden = false }
-            else { NSCursor.unhide() }
-            _ = CGWarpMouseCursorPosition(injector.desktop.point(left: false, y: y))
+            bookCursor.release(at: injector.desktop.point(left: false, y: y))
             // Restore the user's cursor before asking the hardware observer to stop.
             touch.disable()
         }
+    }
+
+    func updateDesktop(_ desktop: Desktop) {
+        edgeWakeIntent.cancel()
+        finishBookLockPointer()
+        if !book { lockReceiver.revoke(write: writer) }
+        injector.desktop = desktop
+        if book && remote && !bookCursor.pin(on: desktop, y: yAtEntry) { relinquish(y: yAtEntry) }
+    }
+
+    func forwardBook(_ e: CGEvent) {
+        guard let row = encodeEvent(e) else { return }
+        // Preserve the hardware deltas before correcting the local cursor.
+        if moves.contains(e.type), !bookCursor.hold(at: e.location) {
+            relinquish(y: yAtEntry)
+            return
+        }
+        if e.type == .mouseMoved { wakeOnPointerActivity(e) }
+        postInput(row)
     }
 
     func relinquish(y: Double) {
@@ -151,9 +269,10 @@ final class Adapter {
     }
 
     // Called on the target Mac for both a physical and a forwarded keyboard.
-    func intercept(_ t: CGEventType, _ code: Int, _ flags: CGEventFlags, _ repeated: Bool) -> Bool {
-        if code == 9 && withheldV {
-            if t == .keyUp { withheldV = false }
+    func intercept(_ t: CGEventType, _ code: Int, _ flags: CGEventFlags, _ repeated: Bool,
+                   keyboard: PasteKeyboard = .local) -> Bool {
+        if code == 9 && withheldPaste.contains(keyboard) {
+            if t == .keyUp { withheldPaste.remove(keyboard) }
             return true
         }
         guard t == .keyDown else { return false }
@@ -164,7 +283,7 @@ final class Adapter {
         if let selection, ProcessInfo.processInfo.systemUptime - selection.time < 1,
            pasteboardRevision() != selection.revision { return false }
         guard let target = PasteTarget() else { return false }
-        pending = target; withheldV = true
+        pending = target; withheldPaste.insert(keyboard)
         writer(["kind":"paste","side":side,"token":target.token]); return true
     }
 
@@ -176,17 +295,140 @@ final class Adapter {
         writer(["kind":"select","side":target,"op":code == 8 ? "copy":"cut","baseline":baseline])
     }
 
+    func pushRightEdge(_ e: CGEvent, pressedButtons: () -> Int = { NSEvent.pressedMouseButtons }) -> Bool {
+        let p = e.location, edge = injector.desktop.edge(left: false)
+        if p.x <= edge.maxX - 24 { edgeArmed = true }
+        guard e.type == .mouseMoved, e.getIntegerValueField(.mouseEventDeltaX) > 0,
+              p.x >= edge.maxX - 2, p.y >= edge.minY, p.y < edge.maxY,
+              localKeys.isEmpty, pressedButtons() == 0,
+              e.flags.intersection([.maskShift,.maskCommand,.maskControl,.maskAlternate]).isEmpty else { return false }
+        if online { return armBook(p, on: injector.desktop) }
+        if wakeCapable {
+            // Even a recently returned cursor is allowed to wake a dark display.
+            // Only an armed edge can start a fresh handoff.
+            if !edgeArmed && edgeWakeIntent.owner == nil && lockSource.token == nil {
+                requestEdgeWake(now: wakeClock(), inForeground: {
+                    self.edgeWakeIntent.readSource(self.foregroundSession) != nil
+                })
+                return false
+            }
+            beginEdgeWake(at: p)
+            return false
+        }
+        if lockSource.available {
+            guard edgeArmed, lockSource.token == nil else { return false }
+            edgeArmed = false
+            lockSource.request(y: injector.desktop.fraction(p, left: false), now: wakeClock(), write: writer)
+            return false
+        }
+        return false
+    }
+
+    func requestEdgeWake(now: Double, inForeground: () -> Bool) {
+        guard book, !online, !remote, wakeCapable, healthy, now >= nextEdgeWake, inForeground() else { return }
+        nextEdgeWake = now + 2
+        writer(["kind":"wakeDisplay"])
+    }
+
+    // The mini may still report an awake display after the monitor went dark.
+    // Rate-limit requests, not motion. Continuous movement can span display-off.
+    func wakeOnPointerActivity(_ e: CGEvent) {
+        guard book, wakeCapable, healthy, !sleeping, !stopping,
+              remote || lockSource.captured, e.type == .mouseMoved,
+              e.getIntegerValueField(.mouseEventDeltaX) != 0 ||
+                e.getIntegerValueField(.mouseEventDeltaY) != 0 else { return }
+        let now = wakeClock()
+        guard now >= nextPointerWakeCheck, now >= nextEdgeWake else { return }
+        guard edgeWakeIntent.readSource(foregroundSession) != nil else {
+            nextPointerWakeCheck = now + 0.25
+            return
+        }
+        nextPointerWakeCheck = now + pointerWakeInterval
+        nextEdgeWake = now + 2
+        writer(["kind":"wakeDisplay"])
+    }
+
+    func updateScreenSleep(_ asleep: Bool?) {
+        guard let asleep else { return }
+        if !book && asleep { lockReceiver.revoke(write: writer) }
+        if asleep == true && screensAsleep != true && remote {
+            injector.release()
+            cancelPending()
+        }
+        let wasAsleep = screensAsleep == true
+        screensAsleep = asleep
+        awakeSamples = 0
+        if !asleep {
+            wakeRequestedAt = nil
+            if needsEntryWarp { finishMiniEntry() }
+            else if wasAsleep && remote && !foregroundSession() { relinquish(y: yAtEntry) }
+        }
+    }
+
+    func requestDisplayWake() {
+        guard !book, !sleeping, !stopping else { return }
+        if let wakeScreen { wakeScreen() }
+        else { displayWake.request(authenticated: true) }
+    }
+
+    // A missed screensDidWake notification must not strand Book's cursor.
+    // Only poll after real user activity. Allow powerd time to settle before
+    // accepting two successive awake samples from the existing 250 ms timer.
+    func checkDisplayWake() {
+        guard let started = wakeRequestedAt else { return }
+        let elapsed = wakeClock() - started
+        if elapsed >= 8 {
+            wakeRequestedAt = nil
+            if remote { relinquish(y: yAtEntry) }
+            return
+        }
+        guard elapsed >= 1 else { return }
+        awakeSamples = readDisplaySleep() == false ? awakeSamples + 1 : 0
+        if awakeSamples >= 2 { updateScreenSleep(false) }
+    }
+
+    func positionOnMini(y: Double) -> Bool {
+        injector.desktop = Desktop()
+        injector.position = injector.desktop.point(left: true, y: y)
+        return CGWarpMouseCursorPosition(injector.position) == .success
+    }
+
+    private func finishMiniEntry() {
+        refresh()
+        guard healthy, remote, online, positionOnMini(y: yAtEntry) else {
+            relinquish(y: yAtEntry)
+            return
+        }
+        needsEntryWarp = false
+    }
+
     func capture(_ t: CGEventType, _ e: CGEvent, gesture: Bool) -> Bool {
         if t == .tapDisabledByTimeout || t == .tapDisabledByUserInput {
+            edgeWakeIntent.cancel()
+            finishBookLockPointer()
             relinquish(y: yAtEntry)
             if t == .tapDisabledByUserInput {
                 if gesture { gestureStoppedByUser = true } else { stoppedByUser = true }
-            } else if let port = gesture ? gestureTap : tap { CGEvent.tapEnable(tap: port, enable: true) }
+            }
             refresh(); return false
         }
         guard e.getIntegerValueField(.eventSourceUserData) != marker else { return false }
-        guard healthy, online else { return false }
+        if book { observeEdgeWakeEvent(t, e, gesture: gesture) }
+        guard healthy, online || (book && (wakeCapable || lockSource.available)) else { return false }
         if IsSecureEventInputEnabled() || (keys.contains(t) && !foregroundSession()) { refresh(); return false }
+        if book, consumedEscape, t == .keyUp, e.getIntegerValueField(.keyboardEventKeycode) == 53 {
+            consumedEscape = false; return true
+        }
+        if book && lockSource.token != nil {
+            if captureLockPointer(t, e, gesture: gesture) { return true }
+        }
+        if !online {
+            if keys.contains(t) {
+                let code = Int(e.getIntegerValueField(.keyboardEventKeycode))
+                if t == .keyDown { localKeys.insert(code) } else if t == .keyUp { localKeys.remove(code) }
+            } else if !gesture && t == .mouseMoved { return pushRightEdge(e) }
+            return false
+        }
         if gesture { return book && remote }
         let code = Int(e.getIntegerValueField(.keyboardEventKeycode)), repeated = e.getIntegerValueField(.keyboardEventAutorepeat) != 0
         if t == .keyUp && code == 53 && consumedEscape { consumedEscape = false; return true }
@@ -194,9 +436,7 @@ final class Adapter {
             consumedEscape = true; relinquish(y: yAtEntry); return true
         }
         if book && remote {
-            if let row = encodeEvent(e) {
-                postInput(row)
-            }
+            forwardBook(e)
             return true
         }
         if keys.contains(t) {
@@ -208,15 +448,12 @@ final class Adapter {
         if moves.contains(t) {
             let dx = e.getIntegerValueField(.mouseEventDeltaX), p = e.location
             if book {
-                let edge = injector.desktop.edge(left: false)
-                if p.x <= edge.maxX - 24 { edgeArmed = true }
-                if t == .mouseMoved, edgeArmed, dx > 0, p.x >= edge.maxX - 2, p.y >= edge.minY, p.y < edge.maxY,
-                   localKeys.isEmpty, NSEvent.pressedMouseButtons == 0,
-                   e.flags.intersection([.maskShift,.maskCommand,.maskControl,.maskAlternate]).isEmpty { return armBook(p) }
+                return pushRightEdge(e)
             } else if remote {
+                let previous = injector.position
                 injector.position = p
-                let left = injector.desktop.edge(left: true)
-                if t == .mouseMoved, dx < 0, p.x <= left.minX + 1, left.minY <= p.y, p.y < left.maxY, injector.heldButtons.isEmpty {
+                if t == .mouseMoved, dx < 0, injector.heldButtons.isEmpty,
+                   injector.desktop.isOnLeftEdge(previous), injector.desktop.isOnLeftEdge(p) {
                     relinquish(y: injector.desktop.fraction(p, left: true))
                 }
             }
@@ -228,22 +465,66 @@ final class Adapter {
         guard let kind = r["kind"] as? String else { return }
         let y = min(1, max(0, r["y"] as? Double ?? yAtEntry))
         switch kind {
+        case "lockPointerCapability":
+            guard book else { return }
+            let enabled = r["value"] as? Bool == true
+            if enabled && !lockSource.available { edgeArmed = true }
+            if !enabled {
+                let wasHeld = lockSource.captured
+                finishBookLockPointer()
+                if wasHeld { edgeArmed = true }
+            }
+            lockSource.available = enabled
+            continueEdgeWake()
+        case "lockPointer":
+            receiveLockPointer(r)
+        case "wakeCapability":
+            if book {
+                wakeCapable = r["value"] as? Bool == true
+                if !wakeCapable { edgeWakeIntent.cancel() }
+                else { continueEdgeWake() }
+            }
+        case "wakeDisplay":
+            // The engine delivers this command only on the paired control lane.
+            requestDisplayWake()
+            if !book && !sleeping && screensAsleep == true && wakeRequestedAt == nil {
+                wakeRequestedAt = wakeClock()
+            }
         case "online":
-            online = r["value"] as? Bool == true
+            let available = r["value"] as? Bool == true
+            let returningFromRemote = book && online && remote && !available
+            if available {
+                finishBookLockPointer()
+                if !book { lockReceiver.revoke(write: writer) }
+            }
+            // Restore eligibility on reconnect. Only a subsequent physical push
+            // can capture the cursor. A normal return still needs an inward move.
+            if book && available && !online { edgeArmed = true }
+            online = available
             // This helper belongs to one authenticated connection. A temporary
-            // secure-input/lock gate suspends use of the worker's last route.
+            // secure-input/lock gate suspends use of the worker's last route;
+            // an edge wake already in flight keeps its short expiry.
             // A fresh connection starts a new helper with route = "none".
-            if !online { dropFocus(y: y); cancelPending(); selection = nil; localKeys.removeAll(); withheldV = false }
+            if !online { dropFocus(y: y); cancelPending(); selection = nil; localKeys.removeAll(); withheldPaste.removeAll() }
+            if returningFromRemote { edgeArmed = true }
+            if book { continueEdgeWake() }
         case "route":
             if let value = r["source"] as? String, ["book","mini","none"].contains(value) { route = value; selection = nil }
         case "focus":
             guard !book else { return }
             if r["remote"] as? Bool == true {
+                // Book 0.1.6 sends focus on an online edge entry and a separate
+                // wakeDisplay on a locked peer. Both express physical user intent.
+                let observedSleep = readDisplaySleep()
+                requestDisplayWake()
                 refresh()
                 guard healthy, online else { writer(["kind":"return","y":y]); return }
-                cancelPending(); injector.release(); injector.desktop = Desktop()
-                injector.position = injector.desktop.point(left: true, y: y)
-                guard CGWarpMouseCursorPosition(injector.position) == .success else { writer(["kind":"return","y":y]); return }
+                cancelPending(); injector.release()
+                // Preserve a sleep notification across a stale/unknown CG query.
+                if screensAsleep != true { updateScreenSleep(observedSleep ?? screensAsleep ?? true) }
+                needsEntryWarp = screensAsleep == true
+                if needsEntryWarp { wakeRequestedAt = wakeClock() }
+                else if !positionOnMini(y: y) { writer(["kind":"return","y":y]); return }
                 yAtEntry = y; remote = true
             } else { dropFocus(y: y) }
         case "return": if book { dropFocus(y: y) }
@@ -256,19 +537,54 @@ final class Adapter {
             guard healthy, online, !(book && remote), let current = PasteTarget(), saved.matches(current) else { return }
             injector.shortcut(key: 9, flags: .maskCommand)
         case "input":
-            guard !book, remote, healthy, online, let event = r["event"] as? Row else { return }
+            guard !book, let event = r["event"] as? Row else { return }
+            let action = event["type"] as? String == "gesture" ? event["action"] as? String : nil
+            var gestureResult = "input-blocked"
+            defer { if let action { reportDesktopGesture(action, result: gestureResult) } }
+            guard remote, healthy, online else { return }
             if IsSecureEventInputEnabled() || (event["type"] as? String == "key" && !foregroundSession()) { refresh(); return }
-            if event["type"] as? String == "key", let type = numeric(event,"t",10...12), let t = CGEventType(rawValue: UInt32(type)),
-               let code = numeric(event,"code",0...127), let flags = numeric(event, "flags",0...0xffffffff) {
-                let f = CGEventFlags(rawValue: UInt64(flags)), repeated = numeric(event,"repeat",0...1) == 1
-                if intercept(t, code, f, repeated) { return }
-                select(t, code, f, repeated, target: side)
+            if screensAsleep == true {
+                if ["move","scroll"].contains(event["type"] as? String ?? "") ||
+                   (event["type"] as? String == "button" && event["down"] as? Bool == true) {
+                    if wakeRequestedAt == nil { wakeRequestedAt = wakeClock() }
+                    requestDisplayWake()
+                }
+                return
+            }
+            if needsEntryWarp { finishMiniEntry(); guard remote else { return } }
+            if event["type"] as? String == "key" {
+                guard acceptForwardedKey(event) else { return }
             } else if (event["type"] as? String == "button" && event["down"] as? Bool == true) || event["type"] as? String == "gesture" { cancelPending() }
             injector.apply(event) { [weak self] p in
                 if let self { self.relinquish(y: self.injector.desktop.fraction(p, left: true)) }
             }
+            if action != nil { gestureResult = injector.gestureStatus }
         default: break
         }
+    }
+
+    func acceptForwardedKey(_ event: Row) -> Bool {
+        guard let type = numeric(event, "t", 10...12), let t = CGEventType(rawValue: UInt32(type)),
+              let code = numeric(event, "code", 0...127), let rawFlags = numeric(event, "flags", 0...0xffffffff) else { return false }
+        let flags = CGEventFlags(rawValue: UInt64(rawFlags)), repeated = numeric(event, "repeat", 0...1) == 1
+        // A consumed paste never reached the virtual keyboard. Its matching
+        // release still belongs to this keyboard, even if mini also has a local V held.
+        if code == 9 && withheldPaste.contains(.forwarded) && (t == .keyDown || t == .keyUp) {
+            _ = intercept(t, code, flags, repeated, keyboard: .forwarded)
+            return false
+        }
+        guard injector.acceptsKey(event), !intercept(t, code, flags, repeated, keyboard: .forwarded) else { return false }
+        select(t, code, flags, repeated, target: side)
+        return true
+    }
+
+    private func reenableTap(_ port: CFMachPort?) -> CFMachPort? {
+        guard let port else { return nil }
+        CGEvent.tapEnable(tap: port, enable: true)
+        if CGEvent.tapIsEnabled(tap: port) { return port }
+        // The Mach port can outlive the underlying WindowServer event tap.
+        CFMachPortInvalidate(port)
+        return nil
     }
 
     func installTap() {
@@ -286,6 +602,7 @@ final class Adapter {
     }
 
     func start() {
+        if !book { updateScreenSleep(readDisplaySleep()) }
         touch.onStatus = { [weak self] in self?.ready() }
         touch.onSwipe = { [weak self] action in
             guard let self, self.book, self.healthy, self.online, self.remote else { return }
@@ -297,15 +614,29 @@ final class Adapter {
         func observe(_ center: NotificationCenter, _ name: Notification.Name, _ f: @escaping () -> Void) {
             tokenObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in f() })
         }
-        observe(ws, NSWorkspace.willSleepNotification) { self.sleeping = true; self.refresh() }
-        observe(ws, NSWorkspace.didWakeNotification) { self.sleeping = false; self.refresh() }
+        observe(ws, NSWorkspace.willSleepNotification) { self.sleeping = true; self.displayWake.stop(); self.refresh() }
+        observe(ws, NSWorkspace.didWakeNotification) {
+            self.sleeping = false
+            if !self.book { self.updateScreenSleep(self.readDisplaySleep()) }
+            self.refresh()
+        }
+        if !book {
+            observe(ws, NSWorkspace.screensDidSleepNotification) { self.updateScreenSleep(true) }
+            observe(ws, NSWorkspace.screensDidWakeNotification) { self.updateScreenSleep(false) }
+        }
         observe(ws, NSWorkspace.sessionDidResignActiveNotification) { self.inactive = true; self.refresh() }
         observe(ws, NSWorkspace.sessionDidBecomeActiveNotification) { self.inactive = false; self.refresh() }
-        observe(ws, NSWorkspace.didActivateApplicationNotification) { self.cancelPending() }
+        observe(ws, NSWorkspace.didActivateApplicationNotification) {
+            self.cancelPending()
+            if self.edgeWakeIntent.owner != nil { self.continueEdgeWake() }
+        }
         observe(distributed, Notification.Name("com.apple.screenIsLocked")) { self.locked = true; self.refresh() }
         observe(distributed, Notification.Name("com.apple.screenIsUnlocked")) { self.locked = false; self.refresh() }
-        observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { self.injector.desktop = Desktop() }
-        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in self.refresh() }.tolerance = 0.04
+        observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { self.updateDesktop(Desktop()) }
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            self.refresh()
+            self.checkDisplayWake()
+        }.tolerance = 0.04
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -315,6 +646,10 @@ final class Adapter {
 
     func shutdown() {
         guard !stopping else { return }
+        edgeWakeIntent.cancel()
+        finishBookLockPointer(notify: false)
+        if !book { lockReceiver.revoke(write: { _ in }) }
+        displayWake.stop()
         stopping = true; relinquish(y: yAtEntry); cancelPending(); injector.release()
         if let tap { CFMachPortInvalidate(tap) }; if let gestureTap { CFMachPortInvalidate(gestureTap) }
         CFRunLoopStop(CFRunLoopGetMain())
@@ -353,9 +688,15 @@ if CommandLine.arguments.count == 2,
     exit(0)
 }
 if CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) { selfTest(); exit(0) }
-guard CommandLine.arguments.count == 2, ["book","mini"].contains(CommandLine.arguments[1]) else {
-    fputs("usage: tb-input book|mini|--self-test\n", stderr); exit(64)
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--verify-input-parent" {
+    let role = CommandLine.arguments[2]
+    guard ["book","mini"].contains(role) else { exit(64) }
+    exit(InputParent.permits(role: role) ? 0 : 77)
 }
+guard CommandLine.arguments.count == 2, ["book","mini"].contains(CommandLine.arguments[1]) else {
+    fputs("usage: tb-input book|mini | --verify-input-parent book|mini | --self-test\n", stderr); exit(64)
+}
+guard InputParent.permits(role: CommandLine.arguments[1]) else { exit(77) }
 let adapter = Adapter(CommandLine.arguments[1])
 signal(SIGPIPE, SIG_IGN)
 // Never let a blocked parent stall the HID callback. A full pipe relinquishes

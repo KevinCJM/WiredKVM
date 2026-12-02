@@ -1,11 +1,14 @@
+mod rendezvous;
 mod run;
 mod ui;
 use serde_json::json;
 use std::{
     env,
     io::{self, Read, Write},
-    net::{SocketAddrV4, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
+    process::{self, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -26,39 +29,6 @@ fn session_id() -> io::Result<String> {
     getrandom::getrandom(&mut data).map_err(|_| err("random unavailable"))?;
     Ok(data.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn accept(
-    link: &Link,
-    listener: &TcpListener,
-    advertise: bool,
-    timeout: Option<Duration>,
-) -> io::Result<TcpStream> {
-    listener.set_nonblocking(true)?;
-    let start = Instant::now();
-    let mut last = None;
-    loop {
-        if timeout.is_some_and(|limit| start.elapsed() >= limit) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if last.is_none_or(|t: Instant| t.elapsed() >= SECOND) {
-            if advertise {
-                link.advertise(CONTROL_PORT)?
-            } else {
-                link.validate()?
-            }
-            last = Some(Instant::now());
-        }
-        match link.accept(listener) {
-            Ok(stream) => {
-                stream.set_nonblocking(false)?;
-                return Ok(stream);
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(40))
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
 fn authenticate(
     mut socket: TcpStream,
     book: bool,
@@ -74,31 +44,40 @@ fn authenticate(
     if header[..3] != [b'T', b'K', 1] || header[3] > 1 {
         return Err(err("incompatible Thunderbolt KVM version"));
     }
-    match (book, known && header[3] == 1) {
+    let channel = match (book, known && header[3] == 1) {
         (true, true) => trust.server(socket),
         (false, true) => trust.client(socket),
         (true, false) => trust.pair_server(socket, |code| ui.confirm(code)),
         (false, false) => trust.pair_client(socket, |code| ui.confirm(code)),
+    }?;
+    if book {
+        ui.awaiting_first_peer.store(false, Ordering::Release);
     }
+    Ok(channel)
 }
 struct Lanes {
     ctl: Channel,
     bulk: Channel,
     sockets: [TcpStream; 2],
 }
-fn connect(book: bool, link: &Link, trust: &Trust, ui: &ui::Ui) -> io::Result<Lanes> {
-    let (ctl, bulk_listener) = if book {
-        let control = link.listen(CONTROL_PORT)?;
-        let data = link.listen(BULK_PORT)?;
-        (accept(link, &control, true, None)?, Some(data))
-    } else {
-        let peer = link.discover_peer(Duration::from_secs(3))?;
-        (link.connect(peer, Duration::from_secs(3))?, None)
-    };
-    let peer = match ctl.peer_addr()? {
-        std::net::SocketAddr::V4(s) => *s.ip(),
-        _ => return Err(err("expected IPv4")),
-    };
+fn bulk_target(mut peer: SocketAddr) -> SocketAddr {
+    // IPv6 flow labels describe individual flows. Both sockets must match
+    // address and interface scope; their TCP flow metadata may differ.
+    if let SocketAddr::V6(addr) = &mut peer {
+        addr.set_flowinfo(0);
+    }
+    peer.set_port(BULK_PORT);
+    peer
+}
+
+fn establish(
+    book: bool,
+    ctl: TcpStream,
+    open_bulk: impl FnOnce(SocketAddr) -> io::Result<TcpStream>,
+    trust: &Trust,
+    ui: &ui::Ui,
+) -> io::Result<Lanes> {
+    let peer = bulk_target(ctl.peer_addr()?);
     let s1 = ctl.try_clone()?;
     let mut ctl = authenticate(ctl, book, trust, ui)?;
     s1.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -114,12 +93,8 @@ fn connect(book: bool, link: &Link, trust: &Trust, ui: &ui::Ui) -> io::Result<La
         }
         id
     };
-    let raw = if let Some(listener) = bulk_listener {
-        accept(link, &listener, false, Some(Duration::from_secs(10)))?
-    } else {
-        link.connect(SocketAddrV4::new(peer, BULK_PORT), Duration::from_secs(4))?
-    };
-    if raw.peer_addr()?.ip() != peer {
+    let raw = open_bulk(peer)?;
+    if bulk_target(raw.peer_addr()?) != peer {
         return Err(err("bulk peer address mismatch"));
     }
     let s2 = raw.try_clone()?;
@@ -148,47 +123,122 @@ fn connect(book: bool, link: &Link, trust: &Trust, ui: &ui::Ui) -> io::Result<La
         sockets: [s1, s2],
     })
 }
-fn installer(ui: Arc<ui::Ui>, file: PathBuf) {
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(300));
-        if !ui.installer.swap(false, Ordering::AcqRel) {
-            continue;
+const MANUAL_INSTALL_WINDOW: Duration = Duration::from_secs(600);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum InstallerWindow {
+    FirstPairing,
+    Manual(Instant),
+}
+
+impl InstallerWindow {
+    fn open(awaiting_first_peer: bool, requested: bool, now: Instant) -> Option<Self> {
+        if awaiting_first_peer {
+            Some(Self::FirstPairing)
+        } else if requested {
+            Some(Self::Manual(now + MANUAL_INSTALL_WINDOW))
+        } else {
+            None
         }
-        let result = (|| -> io::Result<()> {
-            if !file.is_file() {
-                return Err(err("mini 安装包缺失"));
-            }
-            let link = Link::discover(None)?;
-            let listener = link.listen(BOOTSTRAP_PORT)?;
-            let stop = AtomicBool::new(false);
-            let url = format!("http://{}:{BOOTSTRAP_PORT}/installer.pkg", link.ip);
-            ui::emit(json!({"event":"installer","url":url}));
-            thread::scope(|scope| {
-                let worker =
-                    scope.spawn(|| tb_net::serve_installer(&link, &listener, &file, &stop));
-                let start = Instant::now();
-                while !worker.is_finished() && start.elapsed() < Duration::from_secs(600) {
-                    thread::sleep(SECOND);
-                    if ui.installer.swap(false, Ordering::AcqRel) {
-                        ui::emit(json!({"event":"installer","url":url}));
-                    }
-                    if link.validate().is_err() {
-                        break;
-                    }
+    }
+
+    fn active(&mut self, awaiting_first_peer: bool, requested: bool, now: Instant) -> bool {
+        match self {
+            Self::FirstPairing => awaiting_first_peer,
+            Self::Manual(deadline) => {
+                if requested {
+                    *deadline = now + MANUAL_INSTALL_WINDOW;
                 }
-                stop.store(true, Ordering::Release);
-                worker.join().map_err(|_| err("安装分发服务退出"))?
-            })
-        })();
-        if let Err(e) = result {
-            ui::status(format!("安装分发：{e}"));
+                now < *deadline
+            }
+        }
+    }
+}
+
+fn installer(ui: Arc<ui::Ui>, file: PathBuf) {
+    thread::spawn(move || {
+        let mut last_error = None;
+        loop {
+            thread::sleep(SECOND);
+            let Some(mut window) = InstallerWindow::open(
+                ui.awaiting_first_peer.load(Ordering::Acquire),
+                ui.installer.swap(false, Ordering::AcqRel),
+                Instant::now(),
+            ) else {
+                continue;
+            };
+            let result = (|| -> io::Result<()> {
+                if !file.is_file() {
+                    return Err(err("mini 安装包缺失"));
+                }
+                let link = Link::discover(None)?;
+                let listener = link.listen(BOOTSTRAP_PORT)?;
+                let stop = AtomicBool::new(false);
+                let url = format!("http://{}:{BOOTSTRAP_PORT}/installer.pkg", link.ip);
+                let first_pairing = window == InstallerWindow::FirstPairing;
+                ui::emit(json!({"event":"installer","url":url}));
+                last_error = None;
+                let result = thread::scope(|scope| {
+                    let worker = scope.spawn(|| {
+                        tb_net::serve_installer(&link, &listener, &file, &stop, first_pairing)
+                    });
+                    while !worker.is_finished() {
+                        thread::sleep(SECOND);
+                        let requested = ui.installer.swap(false, Ordering::AcqRel);
+                        if !window.active(
+                            ui.awaiting_first_peer.load(Ordering::Acquire),
+                            requested,
+                            Instant::now(),
+                        ) {
+                            // A click right as the first peer pairs starts a fresh manual window.
+                            if requested {
+                                ui.installer.store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+                        if link.validate().is_err() {
+                            break;
+                        }
+                        if requested {
+                            ui::emit(json!({"event":"installer","url":url}));
+                        }
+                    }
+                    stop.store(true, Ordering::Release);
+                    worker.join().map_err(|_| err("安装分发服务退出"))?
+                });
+                ui::emit(json!({"event":"installerClosed"}));
+                result
+            })();
+            if let Err(e) = result {
+                let message = format!("安装分发：{e}");
+                if last_error.as_ref() != Some(&message) {
+                    ui::status(&message);
+                    last_error = Some(message);
+                }
+            }
         }
     });
 }
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.len() == 2
+        && args[0] == "--verify-input-parent"
+        && matches!(args[1].as_str(), "book" | "mini")
+    {
+        let mut child = Command::new(env::current_exe()?.with_file_name("tb-input"))
+            .arg("--verify-input-parent")
+            .arg(&args[1])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        drop(child.stdin.take());
+        let status = child.wait()?;
+        let code = status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+        process::exit(code);
+    }
     if args.len() != 3 || !matches!(args[0].as_str(), "book" | "mini") || args[1] != "--resources" {
-        return Err(err("usage: tb-engine book|mini --resources DIRECTORY"));
+        return Err(err("usage: tb-engine book|mini --resources DIRECTORY | tb-engine --verify-input-parent book|mini"));
     }
     let role = &args[0];
     let book = role == "book";
@@ -201,35 +251,72 @@ fn main() -> io::Result<()> {
         installer(ui.clone(), Path::new(&args[2]).join("mini.pkg"));
     }
     let mut last = String::new();
-    let mut offered = false;
+    let mut retry = rendezvous::Retry::new();
     loop {
         let result = (|| -> io::Result<()> {
-            let link = Link::discover(None)?;
+            let candidates = rendezvous::discover()?;
             let trust = Trust::keychain(role)?;
-            if book && !offered && !trust.is_paired()? {
-                ui.installer.store(true, Ordering::Release);
-                offered = true;
+            if book {
+                ui.awaiting_first_peer
+                    .store(!trust.is_paired()?, Ordering::Release);
             }
-            let waiting = format!(
-                "雷电接口 {} 已就绪，等待{}",
-                link.name,
-                if book { " mini" } else { " Book" }
-            );
+            let waiting = if book {
+                "有线接口已就绪，等待 mini"
+            } else {
+                "有线接口已就绪，等待 Book"
+            };
             if last != waiting {
-                ui::status(&waiting);
-                last = waiting
+                ui::status(waiting);
+                last = waiting.to_owned();
             }
-            let lanes = connect(book, &link, &trust, &ui)?;
+            let (link, ctl, listener) = rendezvous::wait_for_control(book, candidates)?;
+            let lanes = establish(book, ctl, |peer| link.bulk(peer, listener), &trust, &ui)?;
+            let phase = match link {
+                rendezvous::Cable::V6(_) => "authenticated-v6",
+                rendezvous::Cable::V4(_) => "authenticated-v4",
+            };
+            ui::emit(json!({"event":"connectionPhase","phase":phase}));
             ui::status("已认证，正在连接键鼠与剪贴板");
-            run::session(role, &bin, link, lanes)
+            let result = run::session(role, &bin, || link.validate(), lanes);
+            retry = rendezvous::Retry::new();
+            result
         })();
         if let Err(e) = result {
-            let message = format!("等待雷电重连 · {e}");
+            let message = format!("等待有线重连 · {e}");
             if last != message {
                 ui::status(&message);
                 last = message;
             }
         }
-        thread::sleep(SECOND);
+        thread::sleep(retry.next_delay());
+    }
+}
+
+#[cfg(test)]
+mod connect_tests;
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+
+    #[test]
+    fn first_install_lasts_until_pairing_including_reconnects() {
+        let start = Instant::now();
+        let later = start + MANUAL_INSTALL_WINDOW * 3;
+        let mut first = InstallerWindow::open(true, false, start).unwrap();
+        assert!(first.active(true, false, later));
+        assert_eq!(InstallerWindow::open(true, false, later), Some(first));
+        assert!(!first.active(false, false, later));
+        assert_eq!(InstallerWindow::open(false, false, later), None);
+    }
+
+    #[test]
+    fn manual_window_expires_and_an_explicit_request_renews_it() {
+        let start = Instant::now();
+        let mut manual = InstallerWindow::open(false, true, start).unwrap();
+        let reopen = start + MANUAL_INSTALL_WINDOW - SECOND;
+        assert!(manual.active(false, true, reopen));
+        assert!(manual.active(false, false, start + MANUAL_INSTALL_WINDOW));
+        assert!(!manual.active(false, false, reopen + MANUAL_INSTALL_WINDOW));
     }
 }

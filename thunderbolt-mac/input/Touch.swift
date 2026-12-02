@@ -39,22 +39,81 @@ private struct TouchAPI {
 }
 
 struct FourFingerSwipe {
-    var ids = Set<Int32>()
-    var origin = CGPoint.zero
-    var fired = false
-    mutating func update(_ contacts: [Int32: CGPoint]) -> String? {
-        guard contacts.count == 4 else { self = FourFingerSwipe(); return nil }
-        var center = CGPoint.zero
-        for point in contacts.values { center.x += point.x / 4; center.y += point.y / 4 }
-        let current = Set(contacts.keys)
-        guard ids == current else { ids = current; origin = center; fired = false; return nil }
-        guard !fired else { return nil }
-        let dx = center.x - origin.x, dy = center.y - origin.y
+    // The two normalized axes each span 0...1 despite different physical
+    // lengths. The scale is relative to pad height; no unit assumption.
+    private let widthToHeight: CGFloat
+    private var origins = [Int32: CGPoint]()
+    private var fired = false
+    private var liftingSince: Double?
+
+    init(width: NSNumber? = nil, height: NSNumber? = nil) {
+        widthToHeight = Self.surfaceRatio(width: width, height: height)
+    }
+
+    private static func surfaceRatio(width: NSNumber?, height: NSNumber?) -> CGFloat {
+        guard let width, let height,
+              CFGetTypeID(width) == CFNumberGetTypeID(), CFGetTypeID(height) == CFNumberGetTypeID(),
+              width.doubleValue.isFinite, height.doubleValue.isFinite,
+              width.doubleValue > 0, height.doubleValue > 0 else { return 1 }
+        let ratio = width.doubleValue / height.doubleValue
+        return (1...2.5).contains(ratio) ? CGFloat(ratio) : 1
+    }
+
+    private mutating func begin(_ contacts: [Int32: CGPoint]) {
+        origins = contacts.count == 4 ? contacts : [:]
+        fired = false
+        liftingSince = nil
+    }
+
+    mutating func update(_ contacts: [Int32: CGPoint], ending: [Int32: CGPoint] = [:],
+                         at time: Double = ProcessInfo.processInfo.systemUptime) -> String? {
+        // A momentary lift/recontact of one finger is still the same swipe.
+        if fired {
+            if contacts.count >= 3 && contacts.keys.filter({ origins[$0] != nil }).count >= 3 { return nil }
+            begin(contacts)
+            return nil
+        }
+        guard !origins.isEmpty, contacts.count <= 4,
+              contacts.keys.allSatisfy({ origins[$0] != nil }) else {
+            begin(contacts)
+            return nil
+        }
+        if let liftingSince, !(0...0.060).contains(time - liftingSince) {
+            begin(contacts)
+            return nil
+        }
+        // BreakTouch (5) carries the final location, but is never counted as
+        // a finger down. Evaluate this last sample before dropping the chord.
+        let deltas = origins.compactMap { id, origin -> CGPoint? in
+            guard let point = contacts[id] ?? ending[id] else { return nil }
+            return CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+        }
+        guard deltas.count >= 3 else { begin(contacts); return nil }
+        func commonDelta(_ axis: KeyPath<CGPoint, CGFloat>) -> CGFloat {
+            // Require at least three of the four fingers to move together.
+            let values = deltas.map { $0[keyPath: axis] }.sorted()
+            if values[values.count - 3] > 0 { return values[values.count - 3] }
+            return min(0, values[2])
+        }
+        let dx = commonDelta(\.x), dy = commonDelta(\.y)
+        let physicalX = abs(dx) * widthToHeight
         let action: String
-        if abs(dx) > 0.085 && abs(dx) > abs(dy) * 1.35 { action = dx > 0 ? "spaceLeft" : "spaceRight" }
-        else if abs(dy) > 0.085 && abs(dy) > abs(dx) * 1.35 { action = dy > 0 ? "missionControl" : "appWindows" }
-        else { return nil }
-        fired = true
+        if liftingSince == nil && abs(dy) > 0.085 && abs(dy) > abs(dx) * 1.35 {
+            action = dy > 0 ? "missionControl" : "appWindows"
+        } else if abs(dx) > 0.05 && physicalX > 0.085 && physicalX > abs(dy) * 1.35 {
+            action = dx > 0 ? "spaceLeft" : "spaceRight"
+        } else {
+            // Complete an already-moving four-finger chord when one finger
+            // lifts slightly earlier. A stationary fourth-finger tap cannot
+            // turn a subsequent three-finger drag into a desktop switch.
+            if contacts.count == 4 { liftingSince = nil }
+            else if contacts.count == 3 && physicalX > 0.035 && physicalX > abs(dy) * 1.35 {
+                liftingSince = liftingSince ?? time
+            } else { begin(contacts) }
+            return nil
+        }
+        fired = contacts.count >= 3
+        if !fired { begin(contacts) }
         return action
     }
 }
@@ -77,7 +136,8 @@ final class TouchStream {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         guard (os.majorVersion, os.minorVersion, os.patchVersion) == (15, 6, 1) else { change("unsupported-macos"); return }
         guard failedStop == nil else { change("observer-stop-failed"); return }
-        guard active == nil, let api, let array = api.list()?.takeRetainedValue() else { change("observer-unavailable"); return }
+        guard active == nil else { return }
+        guard let api, let array = api.list()?.takeRetainedValue() else { change("observer-unavailable"); return }
         let n = CFArrayGetCount(array)
         guard (1...32).contains(n) else { change("no-built-in-trackpad"); return }
         let matches: [Device] = (0..<n).compactMap { i in
@@ -94,8 +154,13 @@ final class TouchStream {
         guard matches.count == 1 else { change("no-unique-built-in-trackpad"); return }
         let d = matches[0]
         guard api.running(d) == 0 else { change("device-busy"); return }
+        let selectedService = api.service(d)
+        func dimension(_ key: String) -> NSNumber? {
+            IORegistryEntryCreateCFProperty(selectedService, key as CFString, nil, 0)?.takeRetainedValue() as? NSNumber
+        }
+        let recognition = FourFingerSwipe(width: dimension("Sensor Surface Width"), height: dimension("Sensor Surface Height"))
         devices = array
-        lock.lock(); active = d; generation &+= 1; reported = false; fault = false; swipe = FourFingerSwipe(); lock.unlock()
+        lock.lock(); active = d; generation &+= 1; reported = false; fault = false; swipe = recognition; lock.unlock()
         api.register(d, contactCallback)
         guard api.start(d, 0) == 0 else { disable(); change("observer-start-failed"); return }
         change("awaiting-contacts")
@@ -131,21 +196,34 @@ final class TouchStream {
                 if let action { self.onSwipe(action) }
             }
         }
-        guard (0...16).contains(count), count == 0 || buffer != nil, time.isFinite, time >= 0, UInt32(exactly: frame) != nil
-        else { fault = true; report("unsupported-contact-layout"); return }
-        var contacts = [Int32: CGPoint](), seen = Set<Int32>()
+        guard let sample = TouchFrame(buffer, count, time, frame) else {
+            fault = true; report("unsupported-contact-layout"); return
+        }
+        if !reported && !sample.contacts.isEmpty { reported = true; report("contact-frames") }
+        if let action = swipe.update(sample.contacts, ending: sample.ending, at: time) { report("four-finger-recognized", action) }
+    }
+}
+
+struct TouchFrame {
+    let contacts: [Int32: CGPoint], ending: [Int32: CGPoint]
+
+    init?(_ buffer: UnsafeRawPointer?, _ count: Int, _ time: Double, _ frame: Int) {
+        guard (0...16).contains(count), count == 0 || buffer != nil,
+              time.isFinite, time >= 0, let expected = UInt32(exactly: frame) else { return nil }
+        var contacts = [Int32: CGPoint](), ending = [Int32: CGPoint](), seen = Set<Int32>()
         for i in 0..<count {
             let r = buffer!.advanced(by: i * 96)
             let number = r.loadUnaligned(as: UInt32.self), timestamp = r.loadUnaligned(fromByteOffset: 8, as: Double.self)
             let id = r.loadUnaligned(fromByteOffset: 16, as: Int32.self), state = r.loadUnaligned(fromByteOffset: 20, as: Int32.self)
             let x = r.loadUnaligned(fromByteOffset: 32, as: Float.self), y = r.loadUnaligned(fromByteOffset: 36, as: Float.self)
-            guard number == UInt32(frame), abs(timestamp - time) <= 0.1, id >= 0, (0...7).contains(state),
+            guard number == expected, abs(timestamp - time) <= 0.1, id >= 0, (0...7).contains(state),
                   seen.insert(id).inserted, (-0.25...1.25).contains(x), (-0.25...1.25).contains(y)
-            else { fault = true; report("unsupported-contact-layout"); return }
-            if state == 3 || state == 4 { contacts[id] = CGPoint(x: Double(x), y: Double(y)) }
+            else { return nil }
+            let point = CGPoint(x: Double(x), y: Double(y))
+            if state == 3 || state == 4 { contacts[id] = point }
+            else if state == 5 { ending[id] = point }
         }
-        if !reported && !contacts.isEmpty { reported = true; report("contact-frames") }
-        if let action = swipe.update(contacts) { report("four-finger-recognized", action) }
+        self.contacts = contacts; self.ending = ending
     }
 }
 

@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import ServiceManagement
 import Darwin
 
@@ -10,6 +11,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var guardian = SMAppService.agent(plistName: bundle.bundleIdentifier! + ".guardian.plist")
     lazy var recovery = RecoveryState(identifier: bundle.bundleIdentifier!)
     let status = NSMenuItem(title: "正在启动", action: nil, keyEquivalent: "")
+    let desktopGestures = NSMenuItem(title: "切换桌面 · 等待连接", action: nil, keyEquivalent: "")
     let login = NSMenuItem(title: "登录时启动", action: #selector(toggleLogin), keyEquivalent: "")
     var item: NSStatusItem!
     var engine: Process?, writePipe: FileHandle?, reader: DispatchSourceRead?
@@ -18,6 +20,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var installerPanel: NSPanel?, installerURL: String?
     var permissionPanel: NSPanel?, permissionProcess: Process?
     var permissionState: NSTextField?, setupRegistrationError: String?
+    var permissionDragView: PermissionDragView?
     var resourceURL: URL { bundle.bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true) }
 
     init(role: String) { self.role = role }
@@ -34,7 +37,9 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
         let heading = NSMenuItem(title: "Thunderbolt KVM · " + (role == "book" ? "Book" : "mini"), action: nil, keyEquivalent: "")
         heading.isEnabled = false; menu.addItem(heading)
-        status.isEnabled = false; menu.addItem(status); menu.addItem(.separator())
+        status.isEnabled = false; menu.addItem(status)
+        if role == "book" { desktopGestures.isEnabled = false; menu.addItem(desktopGestures) }
+        menu.addItem(.separator())
         if role == "book" { add(menu, "显示 mini 安装链接…", #selector(installer)) }
         login.target = self; menu.addItem(login)
         add(menu, "设置输入权限…", #selector(showPermissions))
@@ -114,7 +119,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func onboarding() {
         let alert = NSAlert()
         alert.messageText = "启用 Thunderbolt KVM"
-        alert.informativeText = "登录后自动启动菜单栏应用并等待雷雳连接。应用意外退出时会自动重开；从菜单退出后，本次登录保持关闭。下一步可设置键鼠权限。"
+        alert.informativeText = "登录后自动启动菜单栏应用并等待有线直连。应用意外退出时会自动重开；从菜单退出后，本次登录保持关闭。下一步可设置键鼠权限。"
         alert.addButton(withTitle: "启用登录启动并继续"); alert.addButton(withTitle: "稍后")
         NSApp.activate(ignoringOtherApps: true)
         let confirmed = alert.runModal() == .alertFirstButtonReturn
@@ -127,12 +132,22 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func showPermissions() {
         if permissionPanel == nil {
-            let p = panel("设置键鼠权限", NSSize(width: 500, height: 225))
+            let p = panel("设置键鼠权限", NSSize(width: 500, height: 308))
+            // Keep the drag source visible when System Settings takes focus.
+            p.hidesOnDeactivate = false
             permissionPanel = p
-            _ = line("请在系统提示中允许当前应用或其键鼠助手 tb-input。", in: p,
-                     frame: NSRect(x: 20,y: 170,width: 462,height: 34))
-            let state = line("正在检查本机权限…", in: p, frame: NSRect(x: 20,y: 84,width: 462,height: 83))
-            permissionState = state
+            _ = line("点「辅助功能…」打开系统授权。若列表中没有本应用，可将下方图标拖入列表，再打开它的开关。", in: p,
+                     frame: NSRect(x: 20, y: 248, width: 460, height: 43))
+            let drag = PermissionDragView(frame: NSRect(x: 20, y: 178, width: 314, height: 58), bundle: bundle)
+            p.contentView?.addSubview(drag)
+            permissionDragView = drag
+            let reveal = NSButton(title: "在 Finder 中显示", target: self, action: #selector(revealPermissionTarget))
+            reveal.frame = NSRect(x: 340, y: 190, width: 143, height: 32)
+            p.contentView?.addSubview(reveal)
+            let helper = NSButton(checkboxWithTitle: "系统明确提示 tb-input 时，显示该助手", target: self, action: #selector(selectPermissionTarget(_:)))
+            helper.frame = NSRect(x: 20, y: 144, width: 460, height: 23)
+            p.contentView?.addSubview(helper)
+            permissionState = line("正在检查本机权限…", in: p, frame: NSRect(x: 20, y: 54, width: 460, height: 74))
             button("辅助功能…", #selector(accessibility), in: p, x: 10, width: 115)
             button("输入监控…", #selector(inputMonitoring), in: p, x: 124, width: 115)
             button("登录项…", #selector(loginSettings), in: p, x: 240, width: 96)
@@ -144,7 +159,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func loginSettings() { SMAppService.openSystemSettingsLoginItems() }
-    @objc func closePermissions() { permissionPanel?.close(); permissionPanel = nil; permissionState = nil }
+    @objc func selectPermissionTarget(_ sender: NSButton) {
+        permissionDragView?.target = sender.state == .on ? .inputHelper : .application
+    }
+    @objc func revealPermissionTarget() {
+        guard let drag = permissionDragView else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([drag.target.url(in: bundle)])
+    }
+    @objc func closePermissions() {
+        permissionPanel?.close(); permissionPanel = nil; permissionState = nil; permissionDragView = nil
+    }
     @objc func accessibility() { runPermissions("--request-accessibility") }
     @objc func inputMonitoring() { runPermissions("--request-monitoring") }
     @objc func refreshPermissions() { runPermissions("--permissions") }
@@ -195,6 +219,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.reader?.cancel(); self.reader = nil
                 try? self.writePipe?.close(); self.writePipe = nil; self.engine = nil
                 self.endPair(nil); self.closeInstaller()
+                self.desktopGestures.title = "切换桌面 · 等待连接"
                 if self.quitting { NSApp.reply(toApplicationShouldTerminate: true); return }
                 if ProcessInfo.processInfo.systemUptime - launchTime > 45 { self.retryDelay = 1 }
                 self.retry()
@@ -228,7 +253,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         src.setCancelHandler { try? out.close() }; src.resume()
-        status.title = "等待雷雳连接"
+        status.title = "等待有线直连"
     }
 
     func abortEngine(_ p: Process) {
@@ -252,8 +277,18 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func event(_ row: Message) {
         guard !quitting else { return }
         switch row["event"] as? String {
+        case "connectionPhase":
+            if let phase = row["phase"] as? String,
+               ["authenticated-v6", "authenticated-v4", "input-ready", "display-wake-sent"].contains(phase) {
+                Logger(subsystem: "io.github.wiredkvm.thunderbolt", category: "connection")
+                    .notice("\(phase, privacy: .public)")
+            }
         case "status":
             if let text = row["text"] as? String { status.title = String(text.replacingOccurrences(of: "\n", with: " ").prefix(140)) }
+        case "desktopGestures":
+            if role == "book" {
+                desktopGestures.title = (row["text"] as? String).map { String($0.prefix(140)) } ?? "切换桌面 · 等待连接"
+            }
         case "pair":
             guard let id = row["id"] as? String, !id.isEmpty, id.utf8.count <= 160,
                   let code = row["code"] as? String, code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else { return }
@@ -261,6 +296,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "installer":
             if role == "book", let text = row["url"] as? String, text.utf8.count <= 2048,
                let url = URL(string: text), url.scheme == "http", url.host != nil { showInstaller(text) }
+        case "installerClosed":
+            if role == "book" { closeInstaller() }
         default: break
         }
     }
@@ -279,7 +316,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         b.frame = NSRect(x: x, y: 14, width: width, height: 32); p.contentView?.addSubview(b)
     }
     func showPair(_ id: String, _ code: String) {
-        let p = panel("雷雳直连配对", NSSize(width: 400, height: 177))
+        let p = panel("有线直连配对", NSSize(width: 400, height: 177))
         pairID = id; pairPanel = p; pairExpires = ProcessInfo.processInfo.systemUptime + 90
         _ = line("请核对两台 Mac 显示的配对码。", in: p, frame: NSRect(x: 22,y: 119,width: 355,height: 35))
         _ = line(code, in: p, frame: NSRect(x: 21,y: 58,width: 350,height: 49), font: .monospacedDigitSystemFont(ofSize: 34, weight: .medium))
@@ -302,7 +339,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func showInstaller(_ url: String) {
         closeInstaller(); installerURL = url
         let p = panel("mini 安装链接", NSSize(width: 486, height: 165)); installerPanel = p
-        _ = line("在已用雷雳线连接的 mini 上打开此地址。", in: p, frame: NSRect(x: 20,y: 110,width: 447,height: 36))
+        _ = line("在已用数据线直连的 mini 上，用浏览器打开此地址。", in: p, frame: NSRect(x: 20,y: 110,width: 447,height: 36))
         let address = line(url, in: p, frame: NSRect(x: 20,y: 49,width: 447,height: 60), font: .monospacedSystemFont(ofSize: 13, weight: .regular))
         address.isSelectable = true
         button("复制地址", #selector(copyInstaller), in: p, x: 274, width: 101)
@@ -339,6 +376,7 @@ guard let role = Bundle.main.object(forInfoDictionaryKey: "KVMRole") as? String,
 if CommandLine.arguments.contains("--bundle-check") {
     let bundle = Bundle.main, fm = FileManager.default
     guard let dir = bundle.executableURL?.deletingLastPathComponent(), let resources = bundle.resourceURL,
+          PermissionTarget.checkBundle(bundle, executableDirectory: dir),
           ["tb-engine","tb-input","tb-pasteboard","tb-file-portal","tb-guardian"].allSatisfy({ fm.isExecutableFile(atPath: dir.appendingPathComponent($0).path) }),
           (role == "book") == fm.fileExists(atPath: resources.appendingPathComponent("mini.pkg").path)
     else { fputs("Missing bundle components\n", stderr); exit(78) }

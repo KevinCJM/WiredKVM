@@ -5,7 +5,7 @@ mod link;
 mod trust;
 pub use channel::{Channel, Reader, Writer, MAX_MESSAGE};
 pub use installer::serve_installer;
-pub use link::Link;
+pub use link::{discover_direct, Link, V6Link};
 pub use trust::Trust;
 
 use std::io;

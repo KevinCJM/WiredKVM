@@ -11,6 +11,7 @@ edition = "2021"
 tb-net = { path = "net" }
 tb-clipboard = { path = "clipboard" }
 serde_json = "1"
+libc = "0.2"
 getrandom = "0.2"
 
 [dev-dependencies]
