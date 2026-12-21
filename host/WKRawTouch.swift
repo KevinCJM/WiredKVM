@@ -11,6 +11,7 @@ final class WKRawTouch {
     private var rows: [String] = []
     private var buffer = Data()
     private var failed = false
+    private var ended = false
     private var helperReady = false
     private var hardwareReady = false
     private var remote = false
@@ -25,14 +26,18 @@ final class WKRawTouch {
         p.executableURL=URL(fileURLWithPath:path); p.arguments=["--stream"]
         p.standardInput=incoming; p.standardOutput=outgoing; p.standardError=FileHandle.standardError
         // No USB or target identity is passed to the raw collector.
-        try p.run(); child=p; control=incoming.fileHandleForWriting
         let fd=incoming.fileHandleForWriting.fileDescriptor
         _=fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK)
+        _=fcntl(fd,F_SETNOSIGPIPE,1)
+        try p.run(); child=p; control=incoming.fileHandleForWriting
+        lock.lock(); ended=false; failed=false; buffer.removeAll(); rows.removeAll(); lock.unlock()
         outgoing.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data=handle.availableData
+            // A closed pipe stays readable. Disarm once instead of spinning on EOF.
+            if data.isEmpty {handle.readabilityHandler=nil}
             guard let self else { return }
             self.lock.lock(); defer {self.lock.unlock()}
-            if data.isEmpty {self.failed=true;return}
+            if data.isEmpty {self.ended=true;return}
             if self.buffer.count+data.count>16_384 {self.failed=true;self.buffer.removeAll();return}
             self.buffer.append(data)
             while let n=self.buffer.firstIndex(of:10) {
@@ -65,7 +70,13 @@ final class WKRawTouch {
     }
     private func fault() {leave();helperReady=false;hardwareReady=false}
     private func drain() {
-        lock.lock();let pending=rows;rows.removeAll(keepingCapacity:true);let bad=failed;failed=false;lock.unlock()
+        lock.lock();let pending=rows;rows.removeAll(keepingCapacity:true);let bad=failed;failed=false;let eof=ended;lock.unlock()
+        if eof {
+            timer?.cancel();timer=nil
+            try? control?.close();control=nil
+            fault()
+            return
+        }
         if bad {fault();return}
         for row in pending {
             if row=="H READY" {helperReady=true;arm();continue}

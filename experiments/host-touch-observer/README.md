@@ -1,10 +1,11 @@
-# Book 触点观察器（隔离 Rust 原型）
+# Book 触点观察与转发
 
-只读检查主控机内置妙控板。没有 USB 输出、输入注入、剪贴板访问或被控端代码。
-当前不接入运行中的控制服务。零第三方 crate，独立 workspace，不改变已审核固件。
+只读检查主控机内置妙控板。诊断模式只输出汇总，实时模式向 Book 捕获器发送触点。
+本程序不打开 USB、不注入输入、不读剪贴板。只在 Book 运行。
 
 ```sh
 cargo test --offline --manifest-path experiments/host-touch-observer/Cargo.toml
+cargo test --offline --manifest-path experiments/host-touch-observer/Cargo.toml --features native-mt2
 cargo run --offline --manifest-path experiments/host-touch-observer/Cargo.toml -- --dry-run
 cargo run --offline --manifest-path experiments/host-touch-observer/Cargo.toml -- --inspect
 cargo run --offline --manifest-path experiments/host-touch-observer/Cargo.toml -- --observe --seconds 10
@@ -18,11 +19,14 @@ cargo run --offline --manifest-path experiments/host-touch-observer/Cargo.toml -
   避免迟到回调进入已卸载映像。强杀进程不等于正常清理验证。
 - 回调只复制/校验有限记录、使用 try_lock，输出聚合数量与时序，不保存触点轨迹，不阻塞等待。
   忙时会计数丢帧；此策略只适用于诊断，不是可交付的手势 begin/end 可靠队列。
-- 96 字节记录布局来自公开逆向资料，不是 Apple 稳定 API。仅启用在当前 Book 的 macOS
-  15.6.1 上；版本匹配也不证明布局正确。校验长度、时钟/帧号、ID、状态、坐标和有限值。
-  没有解释压力/形状等未知字段，也没有把记录改成 MT2 报告。
+- 私有回调只给触点数，没有记录长度。读取 96 字节记录前先检查 MultitouchSupport 框架版本。
+  当前支持 10410.6（在 macOS 27.3 实测），另保留原先已验证的 macOS 15.6.1。
+  仍要校验时钟、帧号、ID、状态、坐标和有限值。未知布局保持普通滚动。
+- 实时协议 2 用 `--features native-mt2` 构建。首个真实触点解码成功后才报告 `H READY`。
+  若子进程退出，捕获器解除管道监听，释放远端触点，回退到普通滚动。重新接管后请在
+  mini 测双指短滑、反向滑动、四指和边缘返回，核对 `rx` 递增且没有新增错误。
 
-当前实机事实：Book macOS 15.6.1，`Apple Internal Keyboard / Trackpad` / SPI / built-in，
+早期诊断记录（macOS 15.6.1）使用 `Apple Internal Keyboard / Trackpad` / SPI / built-in，
 registry ID `4294970335`。首次无交互窗口为零帧；随后用户明确完成两指和四指动作，30 秒
 窗口收到 529 帧、0 无效/丢帧；旧计数器记录 15 帧四个触点，最大数 4；停止状态已核查。
 随后核对更完整的公开阶段声明，state 5 是 BreakTouch，不能继续按 down 计算。已修正为

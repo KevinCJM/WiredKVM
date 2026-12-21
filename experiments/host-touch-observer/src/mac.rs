@@ -296,7 +296,7 @@ extern "C" fn contact_frame(
         data.invalid += 1;
         return 0;
     }
-    // Experimental 96-byte ABI, opt-in and OS-gated below. Never retain Apple's buffer.
+    // Experimental 96-byte ABI, gated below. Never retain Apple's buffer.
     let records = if count == 0 {
         &[]
     } else {
@@ -308,6 +308,31 @@ extern "C" fn contact_frame(
     }
     0
 }
+// The callback provides a count but no record size. Check before reading any bytes.
+fn known_layout(framework: Option<&str>, os: Option<&str>) -> bool {
+    framework == Some("10410.6") || os == Some("15.6.1")
+}
+
+fn version(command: &str, args: &[&str]) -> Option<String> {
+    let result = std::process::Command::new(command)
+        .args(args)
+        .output()
+        .ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(result.stdout).ok()?.trim().to_owned())
+}
+
+#[test]
+fn gate_follows_framework_across_os_updates() {
+    assert!(known_layout(Some("10410.6"), Some("27.3")));
+    assert!(known_layout(Some("10410.6"), None));
+    assert!(known_layout(None, Some("15.6.1")));
+    assert!(!known_layout(Some("10410.60"), Some("27.3")));
+    assert!(!known_layout(None, None));
+}
+
 pub(super) fn run(mode: Mode) -> Result<String, String> {
     let lib = unsafe { Library::load()? };
     let list = unsafe { devices(&lib)? };
@@ -330,14 +355,22 @@ pub(super) fn run(mode: Mode) -> Result<String, String> {
     } else {
         None
     };
-    let os = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !os.status.success() || os.stdout != b"15.6.1\n" {
-        return Err(
-            "Experimental raw ABI is restricted to macOS 15.6.1; no capture started".into(),
-        );
+    let framework = version(
+        "/usr/bin/plutil",
+        &[
+            "-extract",
+            "CFBundleVersion",
+            "raw",
+            "-o",
+            "-",
+            "/System/Library/PrivateFrameworks/MultitouchSupport.framework/Resources/Info.plist",
+        ],
+    );
+    let os = version("/usr/bin/sw_vers", &["-productVersion"]);
+    if !known_layout(framework.as_deref(), os.as_deref()) {
+        return Err(format!(
+            "Unverified MultitouchSupport {framework:?} on {os:?}; no capture started"
+        ));
     }
     let target_id = if let Mode::ObserveUsbTarget(_, id) = mode {
         Some(id)
@@ -449,8 +482,8 @@ fn stream_loop(
     let mut last = None;
     let mut last_sent = Instant::now();
     let mut out = std::io::stdout();
-    writeln!(out, "H READY").map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
+    // Keep ordinary scrolling until the first real contact decodes successfully.
+    let mut ready = false;
     let emit = |rows: Vec<String>, out: &mut std::io::Stdout| -> Result<(), String> {
         for row in rows {
             writeln!(out, "{row}").map_err(|e| e.to_string())?;
@@ -505,6 +538,14 @@ fn stream_loop(
             for _ in 0..128 {
                 match rx.try_recv() {
                     Ok(f) => {
+                        if !ready {
+                            if f.contacts[..f.count].iter().any(|t| t.touching()) {
+                                ready = true;
+                                writeln!(out, "H READY").map_err(|e| e.to_string())?;
+                                out.flush().map_err(|e| e.to_string())?;
+                            }
+                            continue;
+                        }
                         emit(mapper.sample(&f), &mut out)?;
                         last = Some(f);
                         last_sent = Instant::now();
