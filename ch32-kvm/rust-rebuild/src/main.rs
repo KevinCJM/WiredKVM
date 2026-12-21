@@ -5,8 +5,8 @@ mod firmware_build;
 
 const CLIPBOARD: &[&str] = &[
     "WKClipboardProtocol", "WKOnboarding", "WKFnKey", "WKScrollRelay", "WKGestureRelay", "WKInputRelay",
-    "WKStreamFiles", "WKClipboardContent", "WKClipboardTransport", "WKFilePortal",
-    "WKClipboardSelfTest", "WKFilePipelineSelfTest", "WKOnDemandClipboard",
+    "WKStreamFiles", "WKUSBFileStream", "WKClipboardContent", "WKClipboardTransport", "WKFilePortal",
+    "WKClipboardState", "WKClipboardBundle", "WKClipboardSelfTest", "WKFilePipelineSelfTest", "WKOnDemandClipboard",
     "WKCompanionInstall", "WiredKVMCompanion",
 ];
 
@@ -14,7 +14,10 @@ fn required() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = ["native/wiredkvm.cpp", "native/wk_protocol.hpp",
         "native/iphone_edge.hpp", "native/desktop_pointer.hpp", "native/exchange_service.hpp",
         "native/file_transfer_runtime.hpp", "native/clipboard_channel.hpp", "host/macos_capture.swift",
-        "host/WKPointingSource.swift", "host/gui/WiredKVMClipboard.swift", "host/ch32v407_host.swift"]
+        "host/WKPointingSource.swift", "host/WKRawTouch.swift", "host/WKMicrophonePresence.swift",
+        "host/gui/WiredKVMClipboard.swift", "host/ch32v407_host.swift",
+        "native/clipboard-state/Cargo.toml", "native/clipboard-state/Cargo.lock", "native/clipboard-state/src/lib.rs",
+        "native/clipboard-state/include/clipboard_state.h", "native/clipboard-state/include/module.modulemap"]
         .iter().map(PathBuf::from).collect();
     paths.extend(CLIPBOARD.iter().map(|name| PathBuf::from(format!("host/clipboard/{name}.swift"))));
     paths
@@ -63,20 +66,30 @@ fn build_macos(root: &Path, destination: &Path) -> Result<(), String> {
         .arg(root.join("native/wiredkvm.cpp")).arg("-o").arg(output.join("wiredkvm-native"));
     compile(&mut native, "native")?;
     let mut capture = swift(&output);
-    capture.args(["-framework", "ApplicationServices", "-framework", "Cocoa", "-D", "WK_PIXEL_SCROLL"])
+    capture.args(["-framework", "ApplicationServices", "-framework", "Cocoa", "-D", "WK_PIXEL_SCROLL", "-D", "WK_RAW_TOUCH"])
         .arg(output.join("capture-source/main.swift"))
         .arg(root.join("host/clipboard/WKScrollRelay.swift"))
         .arg(root.join("host/clipboard/WKGestureRelay.swift"))
         .arg(root.join("host/WKPointingSource.swift"))
+        .arg(root.join("host/WKRawTouch.swift"))
         .arg("-o").arg(output.join("macos-capture"));
     compile(&mut capture, "capture")?;
+    let state = root.join("native/clipboard-state");
+    let rust_target = output.join("rust-target");
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "--release", "--offline", "--locked", "--manifest-path"])
+        .arg(state.join("Cargo.toml")).arg("--target-dir").arg(&rust_target)
+        .env("MACOSX_DEPLOYMENT_TARGET", "13.0");
+    compile(&mut cargo, "clipboard-state")?;
     for (name, host) in [("wiredkvm-companion", false), ("wiredkvm-ch32-host", true)] {
         let mut command = swift(&output);
-        command.arg("-parse-as-library");
+        command.arg("-parse-as-library").arg("-I").arg(state.join("include"))
+            .arg(rust_target.join("release/libwiredkvm_clipboard_state.a"));
         if host { command.args(["-D", "WK_CH32_TEST"]); }
         for source in CLIPBOARD { command.arg(root.join(format!("host/clipboard/{source}.swift"))); }
         if host {
             command.arg(root.join("host/gui/WiredKVMClipboard.swift"))
+                .arg(root.join("host/WKMicrophonePresence.swift"))
                 .arg(root.join("host/ch32v407_host.swift"));
         }
         command.arg("-o").arg(output.join(name));
