@@ -1,6 +1,56 @@
 import AppKit
 import Darwin
 
+// Fixed input-health metadata only. This is not a command or a readiness grant:
+// the coordinator still verifies the live process identity and parent chain.
+struct WKInputCaptureState: Equatable {
+    static let mainStates: Set<String> = ["sleeping", "inactiveSession", "secureInput",
+        "permissionDenied", "disabledTap", "tapUnavailable", "settling", "ready"]
+    static let gestureStates: Set<String> = ["notRequired", "ready", "degraded"]
+    let pid: Int32
+    let birthSeconds, birthMicroseconds, sequence: UInt64
+    let main, gesture: String
+
+    static func parse(_ line: String) -> Self? {
+        guard line.utf8.count <= 512, !line.contains("\n"), !line.contains("\r") else { return nil }
+        let words = line.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        guard words.count == 7, words[0] == "WK_INPUT_STATE_V1" else { return nil }
+        func number(_ word: String) -> UInt64? {
+            guard !word.isEmpty, word.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return UInt64(word)
+        }
+        guard let pid = number(words[1]), pid > 1, pid <= UInt64(Int32.max),
+              let seconds = number(words[2]), seconds > 0,
+              let micros = number(words[3]), micros < 1_000_000,
+              let sequence = number(words[4]), sequence > 0,
+              mainStates.contains(words[5]), gestureStates.contains(words[6]) else { return nil }
+        return Self(pid: Int32(pid), birthSeconds: seconds, birthMicroseconds: micros,
+            sequence: sequence, main: words[5], gesture: words[6])
+    }
+
+    static func selfTest() {
+        let valid = "WK_INPUT_STATE_V1 20 100 999999 1 ready degraded"
+        precondition(parse(valid)?.sequence == 1)
+        for main in mainStates {
+            for gesture in gestureStates {
+                precondition(parse("WK_INPUT_STATE_V1 20 100 0 2 \(main) \(gesture)") != nil)
+            }
+        }
+        for invalid in [valid + " payload=PRIVATE", valid + "\n", valid + "\r",
+            valid.replacingOccurrences(of: " 20 ", with: " 1 "),
+            valid.replacingOccurrences(of: " 20 ", with: " -20 "),
+            valid.replacingOccurrences(of: " 20 ", with: " 2147483648 "),
+            valid.replacingOccurrences(of: " 100 ", with: " 0 "),
+            valid.replacingOccurrences(of: "999999", with: "1000000"),
+            valid.replacingOccurrences(of: " 1 ready", with: " 0 ready"),
+            valid.replacingOccurrences(of: " 1 ready", with: " 18446744073709551616 ready"),
+            valid.replacingOccurrences(of: "ready", with: "/private/secret"),
+            valid.replacingOccurrences(of: "degraded", with: "PRIVATE"),
+            valid.replacingOccurrences(of: " 20 ", with: "  20 "),
+            String(repeating: "0", count: 513)] { precondition(parse(invalid) == nil) }
+    }
+}
+
 // A bounded, private diagnostic trail. Only protocol metadata is accepted;
 // arbitrary subprocess output and clipboard data are never persisted.
 final class WKClipboardDiagnostics: @unchecked Sendable {
@@ -9,6 +59,7 @@ final class WKClipboardDiagnostics: @unchecked Sendable {
     private let queue = DispatchQueue(label: "WiredKVM.clipboard.diagnostics")
     private let lock = NSLock()
     private var queued = 0
+    private var lastInputState: String?
     init(directory: URL? = nil) {
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WiredKVM/Diagnostics", isDirectory: true)
@@ -63,6 +114,11 @@ final class WKClipboardDiagnostics: @unchecked Sendable {
         guard let prefix = words.first else { return nil }
         let allowed: Set<String>
         switch prefix {
+        case "WK_INPUT_CAPTURE_STARTED", "CH32_CAPTURE_STARTED":
+            return words.count == 1 && line == prefix ? line : nil
+        case "WK_INPUT_STATE_V1":
+            guard let state = WKInputCaptureState.parse(line) else { return nil }
+            return "WK_INPUT_STATUS main=\(state.main) gesture=\(state.gesture)"
         case "CPP_RAW_TOUCH_STATUS":
             return words.count == 2 && rawTouchStatus(words[1]) ? line : nil
         case "CPP_WIREDKVM_FAILURE":
@@ -114,6 +170,10 @@ final class WKClipboardDiagnostics: @unchecked Sendable {
         guard let safe = Self.filtered(line) else { return }
         lock.lock()
         guard queued < 128 else { lock.unlock(); return }
+        if safe.hasPrefix("WK_INPUT_STATUS ") {
+            guard lastInputState != safe else { lock.unlock(); return }
+            lastInputState = safe
+        }
         queued += 1; lock.unlock()
         let text = "time=\(String(format: "%.3f", Date().timeIntervalSince1970)) \(safe)\n"
         queue.async { [self] in
@@ -143,6 +203,7 @@ final class WKClipboardDiagnostics: @unchecked Sendable {
 
     func flushForTest() { queue.sync {} }
     static func selfTest() throws {
+        WKInputCaptureState.selfTest()
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("wk-diag-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         let log = WKClipboardDiagnostics(directory: temporary)
@@ -153,6 +214,12 @@ final class WKClipboardDiagnostics: @unchecked Sendable {
         log.record("CPP_WIREDKVM_FAILURE code=WK1_OVERFLOW")
         log.record("CPP_WIREDKVM_FAILURE code=PRIVATE_CONTENT")
         log.record("CPP_WIREDKVM_ERROR PRIVATE_CONTENT")
+        log.record("WK_INPUT_CAPTURE_STARTED")
+        log.record("WK_INPUT_STATE_V1 20 100 0 1 secureInput degraded")
+        log.record("WK_INPUT_STATE_V1 20 100 0 2 secureInput degraded")
+        log.record("WK_INPUT_STATE_V1 20 100 0 3 ready ready")
+        log.record("WK_INPUT_STATE_V1 20 100 0 4 secureInput degraded")
+        log.record("WK_INPUT_STATE_V1 20 100 0 2 ready ready payload=PRIVATE_CONTENT")
         let status = "CPP_RAW_TOUCH_STATUS MT2,version=2,enabled=1,faults=0,rx=10,max_contacts=4,resets=1,gets=1,sets=1,get_ids=1,set_ids=1,errors=0,inputs=10"
         let profile = status + ",bp=1,bpl=ffff,bpg=10,bph=17d7840,bpm=ffff,bp0=200:1:200:1:1:0:1:0:0,bp1=200:1:200:1:1:0:1:0:0"
         let numericIO = "steps elapsedUs gapMaxUs pendingMax inFlightMax readWaitSteps windowFullSteps readCalls readBytes readZero readMax writeCalls writeWanted writeBytes writeZero writePartial writeMax".split(separator:" ").map { "\($0)=1" }.joined(separator:" ")
@@ -179,6 +246,10 @@ final class WKClipboardDiagnostics: @unchecked Sendable {
         let text = try String(contentsOf: log.fileURL, encoding: .utf8)
         precondition(text.contains("transfer=7") && !text.contains("PRIVATE_CONTENT") && !text.contains("/private/secret"))
         precondition(text.contains("CPP_WIREDKVM_FAILURE code=WK1_OVERFLOW"))
+        precondition(text.contains("WK_INPUT_CAPTURE_STARTED") && text.contains("WK_INPUT_STATUS main=secureInput gesture=degraded"))
+        precondition(!text.contains("WK_INPUT_STATE_V1") && !text.contains("20 100"))
+        precondition(text.components(separatedBy: "WK_INPUT_STATUS main=secureInput gesture=degraded").count == 3)
+        precondition(text.components(separatedBy: "WK_INPUT_STATUS main=ready gesture=ready").count == 2)
         precondition(text.contains("CPP_RAW_TOUCH_STATUS MT2,") && text.contains("bp0=200:1:200:1:1:0:1:0:0"))
         let permissions = try FileManager.default.attributesOfItem(atPath: log.fileURL.path)[.posixPermissions] as! NSNumber
         precondition(permissions.intValue & 0o777 == 0o600)
@@ -407,7 +478,7 @@ final class WKClipboardProcess {
             if words.count==4, words[1]=="PASTE", ["IN","OUT"].contains(words[2]), Self.validToken(words[3]) {
                 let value=WKPasteProgress(token:words[3],remote:words[2]=="OUT",phase:.started)
                 pasteProgress=value; onPasteProgress?(value)
-            } else if words.count==7, words[1]=="PASTE" {
+            } else if (words.count == 7 && words[1] == "PASTE") || (words.count == 8 && words[1] == "WINPASTE") {
                 let value=WKPasteProgress(token:words[2],remote:words[3]=="1",phase:.started)
                 pasteProgress=value; onPasteProgress?(value)
             } else if words.count==3,words[1]=="CANCEL" {
@@ -473,6 +544,9 @@ final class WKClipboardProcess {
             if parts.count == 2 && parts[0] == "WKCLIP_LINK" && parts[1] == "1" {
                 onControl?("CLIPBOARD STATE 1"); continue
             }
+            if parts.count == 2, parts[0] == "WKCLIP_WINDOW", Self.validNumber(String(parts[1])) {
+                onControl?("CLIPBOARD WINDOW \(parts[1])"); continue
+            }
             if parts.count == 2, parts[0] == "WKCLIP_ROUTE", Self.validRoute(String(parts[1])) {
                 onControl?("CLIPBOARD ROUTE \(parts[1])"); continue
             }
@@ -482,8 +556,8 @@ final class WKClipboardProcess {
                 onControl?("CLIPBOARD RESULT \(parts[1]).ready.\(parts[3])"); continue
             }
             if parts.count == 3, parts[0] == "WKCLIP_RESULT", Self.validNumber(String(parts[1])),
-               ["blocked", "cancelled"].contains(String(parts[2])) {
-                finishProgress(String(parts[1]), completed: false)
+               ["blocked", "cancelled", "pasted"].contains(String(parts[2])) {
+                finishProgress(String(parts[1]), completed: parts[2] == "pasted")
                 onControl?("CLIPBOARD RESULT \(parts[1]).\(parts[2])"); continue
             }
             if parts.count == 3 && parts[0] == "WKCLIP_ORIGIN" &&
@@ -576,6 +650,8 @@ final class WKClipboardProcess {
         if f[1]=="CONTEXT" { return f.count==5 && validNumber(f[2]) && ["0","1"].contains(f[3]) && validNumber(f[4]) }
         if f[1]=="SELECT" { return f.count==7 && validNumber(f[2]) && ["0","1"].contains(f[3]) &&
             ["copy","cut"].contains(f[4]) && validNumber(f[5]) && validNumber(f[6]) }
+        if f[1]=="REPLAY" { return f.count==3 && validNumber(f[2]) }
+        if f[1]=="WINPASTE" { return f.count == 8 && f[3] == "1" && f[2...7].allSatisfy(validNumber) }
         if f[1]=="PASTE", f.count==7 { return validNumber(f[2]) && ["0","1"].contains(f[3]) && f[4...6].allSatisfy(validNumber) }
         // Old tests and pre-upgrade producers may send these; version gating
         // still prevents old peers from enabling the v2 clipboard route.

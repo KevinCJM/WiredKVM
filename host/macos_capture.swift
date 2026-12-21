@@ -14,7 +14,65 @@ import Carbon.HIToolbox
 // Keyboard interception can stop under Secure Event Input while mouse events
 // still arrive. Treat input ownership as one lease, not independent devices.
 private enum InputSafetyBlock: String {
-    case sleeping, inactiveSession, secureInput, disabledTap
+    case sleeping, inactiveSession, secureInput, permissionDenied, disabledTap, tapUnavailable
+}
+private enum InputTapObservation { case enabled, disabled, unavailable }
+private struct InputTapRecovery {
+    private(set) var attempts = 0
+    private(set) var userDisabled = false
+    private var enabledSince: TimeInterval?
+    private var nextAttemptAt = -Double.infinity
+    mutating func interrupted(byUserInput: Bool) {
+        if byUserInput { userDisabled = true }
+        enabledSince = nil
+    }
+    // Both callbacks and a missed-callback polling repair use the same budget.
+    // A user-input disable is never overridden by this process. Quartz must
+    // independently report an enabled tap continuously before the latch clears.
+    mutating func observe(_ observation: InputTapObservation, permitted: Bool,
+                          now: TimeInterval, authorize: () -> Bool = { true }) -> Bool {
+        if observation == .enabled {
+            if enabledSince == nil || now < enabledSince! { enabledSince = now }
+            if now - enabledSince! >= 0.3 { userDisabled = false }
+            if now - enabledSince! >= 5 { attempts = 0; nextAttemptAt = -.infinity }
+            return false
+        }
+        enabledSince = nil
+        guard observation == .disabled, permitted, !userDisabled, attempts < 3,
+              now >= nextAttemptAt, authorize() else { return false }
+        attempts += 1; nextAttemptAt = now + 0.5
+        return true
+    }
+    var exhausted: Bool { attempts >= 3 }
+}
+private struct InputCaptureIdentity {
+    let pid: Int32
+    let birthSeconds: UInt64
+    let birthMicroseconds: UInt64
+    static func current() -> InputCaptureIdentity? {
+        let pid = getpid()
+        var info = proc_bsdinfo()
+        guard pid > 0,
+              proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info,
+                  Int32(MemoryLayout<proc_bsdinfo>.size)) == Int32(MemoryLayout<proc_bsdinfo>.size),
+              info.pbi_start_tvsec > 0, info.pbi_start_tvusec < 1_000_000 else { return nil }
+        return InputCaptureIdentity(pid: pid, birthSeconds: info.pbi_start_tvsec,
+                                    birthMicroseconds: info.pbi_start_tvusec)
+    }
+}
+private struct InputStateReporter {
+    let identity: InputCaptureIdentity
+    private(set) var sequence: UInt64 = 0
+    private var lastState = ""
+    private var lastAt = -Double.infinity
+    init(identity: InputCaptureIdentity) { self.identity = identity }
+    mutating func line(main: String, gesture: String, now: TimeInterval) -> String? {
+        let state = main + " " + gesture
+        guard sequence < UInt64.max,
+              state != lastState || now < lastAt || now - lastAt >= 1 else { return nil }
+        sequence += 1; lastState = state; lastAt = now
+        return "WK_INPUT_STATE_V1 \(identity.pid) \(identity.birthSeconds) \(identity.birthMicroseconds) \(sequence) \(state)"
+    }
 }
 private struct InputSafetyGate {
     private(set) var allowed = false
@@ -34,6 +92,57 @@ private var inputSafetyMonitoring = false // Self-tests run before monitoring.
 private var inputSafetySleeping = false
 private var inputSafetyInactive = false
 private var inputSafetyLastLog = ""
+private var inputSafetyPermission = false
+private var inputMainRecovery = InputTapRecovery()
+private var inputGestureRecovery = InputTapRecovery()
+private var inputGestureWanted = false
+private var inputGestureLastState = "notRequired"
+private var inputStateReporter: InputStateReporter?
+private var inputEdgeArmed = true
+private var inputSafetyClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+private var inputPermissionQuery: () -> Bool = { AXIsProcessTrusted() }
+private var inputSecureQuery: () -> Bool = { IsSecureEventInputEnabled() }
+private var inputMainObservation: () -> InputTapObservation = {
+    guard let tap = tapPort, CFMachPortIsValid(tap) else { return .unavailable }
+    return CGEvent.tapIsEnabled(tap: tap) ? .enabled : .disabled
+}
+private var inputMainEnable: () -> Void = {
+    guard let tap = tapPort, CFMachPortIsValid(tap) else { return }
+    CGEvent.tapEnable(tap: tap, enable: true)
+}
+private var inputGestureObservation: () -> InputTapObservation = {
+#if WK_PIXEL_SCROLL
+    guard let tap = gestureTapPort, CFMachPortIsValid(tap) else { return .unavailable }
+    return CGEvent.tapIsEnabled(tap: tap) ? .enabled : .disabled
+#else
+    return .unavailable
+#endif
+}
+private var inputGestureEnable: () -> Void = {
+#if WK_PIXEL_SCROLL
+    guard let tap = gestureTapPort, CFMachPortIsValid(tap) else { return }
+    CGEvent.tapEnable(tap: tap, enable: true)
+#endif
+}
+private func inputGestureState() -> String {
+    guard inputGestureWanted else { return "notRequired" }
+    return inputGestureObservation() == .enabled && !inputGestureRecovery.userDisabled ? "ready" : "degraded"
+}
+private func publishInputState(now: TimeInterval) {
+    let main = inputSafetyGate.allowed ? "ready" : (inputSafetyGate.block?.rawValue ?? "settling")
+    if let line = inputStateReporter?.line(main: main, gesture: inputGestureState(), now: now) {
+        fputs(line + "\n", stderr); fflush(stderr)
+    }
+}
+private func beginInputStateReporting(identity: InputCaptureIdentity?,
+                                     started: () -> Void = {
+                                         fputs("WK_INPUT_CAPTURE_STARTED\n", stderr); fflush(stderr)
+                                     }) {
+    // Status attribution is ancillary: loss of libproc metadata must never
+    // disable an otherwise valid, authorized input capture.
+    inputStateReporter = identity.map { InputStateReporter(identity: $0) }
+    started()
+}
 private var inputSafetyReturn: () -> Void = {
     let releaseRemote = activeClient || fileTransferBusy
     cancelFileTransfer()
@@ -48,19 +157,23 @@ private var inputSafetyReturn: () -> Void = {
 @discardableResult
 private func checkInputSafety() -> Bool {
     guard inputSafetyMonitoring else { return true }
-    let now = ProcessInfo.processInfo.systemUptime
+    let now = inputSafetyClock()
     // This cheap public query is checked for EVERY input event/contact, even
     // when no keyboard event or tap-disabled notification reaches us.
+    let observation = inputMainObservation()
     let reason: InputSafetyBlock? = inputSafetySleeping ? .sleeping :
         (inputSafetyInactive ? .inactiveSession :
-        (IsSecureEventInputEnabled() ? .secureInput :
-        ((tapPort.map { CGEvent.tapIsEnabled(tap: $0) } == true) ? nil : .disabledTap)))
+        (inputSecureQuery() ? .secureInput :
+        (!inputSafetyPermission ? .permissionDenied :
+        (observation == .unavailable || (observation == .disabled && inputMainRecovery.exhausted) ? .tapUnavailable :
+        (observation != .enabled || inputMainRecovery.userDisabled ? .disabledTap : nil)))))
     return applyInputSafety(reason, now: now)
 }
 @discardableResult
 private func applyInputSafety(_ reason: InputSafetyBlock?, now: TimeInterval) -> Bool {
     let wasAllowed = inputSafetyGate.allowed
     inputSafetyGate.update(reason, now: now)
+    if reason != nil { inputEdgeArmed = false }
     if !inputSafetyGate.allowed && (wasAllowed || activeClient || fileTransferBusy || clipboardIntents.paste != nil) {
         inputSafetyReturn()
     }
@@ -68,8 +181,41 @@ private func applyInputSafety(_ reason: InputSafetyBlock?, now: TimeInterval) ->
     if state != inputSafetyLastLog {
         // No key values, password text, session dictionary or process names.
         fputs("WiredKVM: INPUT_SAFETY \(state)\n", stderr); inputSafetyLastLog = state
+        publishInputState(now: now)
     }
     return inputSafetyGate.allowed
+}
+private func maintainInputSafety(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    guard inputSafetyMonitoring else { return }
+    inputSafetyPermission = inputPermissionQuery()
+    _ = checkInputSafety()
+    let permitted = !inputSafetySleeping && !inputSafetyInactive && !inputSecureQuery() && inputSafetyPermission
+    let main = inputMainObservation()
+    // Recheck authorization immediately before any attempted repair. Never
+    // request a permission prompt or use event-listening preflight as a second
+    // permission requirement for an already Accessibility-authorized capture.
+    if inputMainRecovery.observe(main, permitted: permitted, now: now, authorize: inputPermissionQuery) {
+        inputMainEnable()
+    }
+    if inputGestureWanted {
+        let gesture = inputGestureObservation()
+        let state = inputGestureState()
+        if inputGestureLastState == "ready" && state != "ready" {
+            _ = applyInputSafety(.disabledTap, now: now)
+        }
+        if inputGestureRecovery.observe(gesture, permitted: permitted, now: now, authorize: inputPermissionQuery) {
+            inputGestureEnable()
+        }
+        inputGestureLastState = inputGestureState()
+    }
+    _ = checkInputSafety()
+    publishInputState(now: now)
+}
+private func noteInputTapInterrupted(gesture: Bool, byUserInput: Bool,
+                                     now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    if gesture { inputGestureRecovery.interrupted(byUserInput: byUserInput) }
+    else { inputMainRecovery.interrupted(byUserInput: byUserInput) }
+    _ = applyInputSafety(.disabledTap, now: now)
 }
 
 private var activeClient = false
@@ -102,6 +248,11 @@ private var lastSwitchAt = CFAbsoluteTimeGetCurrent() - 10
 private var lastLinkSignal = CFAbsoluteTimeGetCurrent()
 private let linkWatchdogSeconds: CFAbsoluteTime = 0.9
 // iPhone accepts HID Command+V; it cannot receive Mac mini's assisted paste.
+private let windowsHIDMode = ProcessInfo.processInfo.environment["WK_CH32_TARGET_PROFILE"] == "windows"
+private let rawWindowsShortcuts = ProcessInfo.processInfo.environment["WK_CROSS_RAW_SHORTCUTS"] == "1"
+private var windowsCommandDeferred = false
+private var windowsCommandUsed = false
+private var windowsEditKeys = Set<Int>()
 private let iphoneHIDMode = ProcessInfo.processInfo.environment["WK_TARGET_IPHONE"] == "1"
 private let desktopAbsoluteMode = !iphoneHIDMode &&
     ProcessInfo.processInfo.environment["WK_TARGET_ABSOLUTE"] == "1"
@@ -120,9 +271,11 @@ private let wiredClipboardEnabled = desktopAbsoluteMode &&
 // Native input has its own transport switch. Enabling scrolling/gestures must
 // not opt into clipboard interception; old clipboard-enabled launches retain
 // their existing native-input behavior.
-private let wiredInputEnabled = desktopAbsoluteMode &&
+private let wiredInputEnabled = !windowsHIDMode && desktopAbsoluteMode &&
     (ProcessInfo.processInfo.environment["WK_WIRED_INPUT"] == "1" || wiredClipboardEnabled)
 private var clipboardPeerReady = false
+private var windowsFocusToken: UInt64 = 0
+private var awaitingWindowsReplay: String?
 private var wiredBookRevision = NSPasteboard.general.changeCount
 private var consumeClipboardCopyKeyUp = false
 private var consumeClipboardPasteKeyUp = false
@@ -135,7 +288,7 @@ private struct ClipboardShortcut {
     let at: TimeInterval
     var epoch: UInt64 = 0
     func valid(remote: Bool, pid: pid_t, now: TimeInterval) -> Bool {
-        self.remote == remote && (remote || self.pid == pid) &&
+        self.remote == remote && ((remote && !windowsHIDMode) || self.pid == pid) &&
             now >= at && now - at <= 180
     }
 }
@@ -223,9 +376,9 @@ private func noteClipboardSelection(cut: Bool) {
 private func replayClipboardShortcut(key: Int) {
     if activeClient {
         let physicalFlags = CGEventSource.flagsState(.combinedSessionState)
-        sendModifiers(.maskCommand)
+        sendModifiers(windowsHIDMode ? .maskControl : .maskCommand)
         if let hid = macToHID[key] { emit("T", hid, 1); emit("T", hid, 0) }
-        sendModifiers(physicalFlags)
+        sendModifiers(physicalFlags, deferCommand: windowsHIDMode && !rawWindowsShortcuts)
     } else {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: false) else { return }
@@ -239,11 +392,12 @@ private func replayClipboardShortcut(key: Int) {
 
 private func receiveClipboardControl(_ operation: String, token: String) {
     guard wiredClipboardEnabled else { return }
+    if operation == "WINDOW" { windowsFocusToken = UInt64(token) ?? 0; return }
     if operation == "STATE" {
         let wasReady = clipboardPeerReady
         clipboardPeerReady = token == "1"
         if !clipboardPeerReady {
-            cancelClipboardShortcut("peer"); clipboardIntents.resetRoute()
+            windowsFocusToken = 0; cancelClipboardShortcut("peer"); clipboardIntents.resetRoute()
         } else if !wasReady {
             clipboardContext()
         }
@@ -280,11 +434,16 @@ private func receiveClipboardControl(_ operation: String, token: String) {
     guard operation == "RESULT" else { return }
     let result = token.split(separator: ".", omittingEmptySubsequences: false)
     guard (result.count == 3 && result[1] == "ready" && UInt64(result[2]) != nil) ||
-          (result.count == 2 && ["blocked", "cancelled"].contains(String(result[1]))) else { return }
+          (result.count == 2 && ["blocked", "cancelled", "pasted"].contains(String(result[1]))) else { return }
     guard
           let pending = clipboardIntents.paste, pending.token == result[0] else { return }
+    if result[1] != "ready" {
+        if result[1] == "pasted" && awaitingWindowsReplay == pending.token { clipboardIntents.pastedOnSide = activeClient }
+        awaitingWindowsReplay = nil; clipboardIntents.paste = nil
+        return
+    }
+    if awaitingWindowsReplay == pending.token { return }
     clipboardIntents.paste = nil
-    guard result[1] == "ready" else { return }
     guard pending.valid(remote: activeClient, pid: clipboardPID(), now: ProcessInfo.processInfo.systemUptime) else {
         clipboardIntent("CANCEL " + pending.token); return
     }
@@ -293,8 +452,15 @@ private func receiveClipboardControl(_ operation: String, token: String) {
         clipboardIntent("CANCEL " + pending.token); return
     }
     wiredBookRevision = NSPasteboard.general.changeCount
-    clipboardIntents.pastedOnSide = activeClient
-    replayClipboardShortcut(key: 9)
+    if activeClient && windowsHIDMode {
+        // Only the Windows endpoint can verify its current foreground.
+        awaitingWindowsReplay = pending.token
+        clipboardIntents.paste = pending
+        clipboardIntent("REPLAY " + pending.token)
+    } else {
+        clipboardIntents.pastedOnSide = activeClient
+        replayClipboardShortcut(key: 9)
+    }
 }
 
 private func clipboardTimeout() {
@@ -326,7 +492,9 @@ private func requestClipboardShortcut(keyCode: Int, flags: CGEventFlags, repeatK
               let token = clipboardIntents.beginPaste(remote: activeClient, pid: clipboardPID(),
                                                        now: ProcessInfo.processInfo.systemUptime) else { return false }
         consumeClipboardPasteKeyUp = true
-        clipboardIntent("PASTE \(token) \(activeClient ? 1 : 0) \(clipboardIntents.inputSequence) \(activeClient ? 0 : NSPasteboard.general.changeCount) \(clipboardIntents.focusEpoch)")
+        let verb = activeClient && windowsHIDMode ? "WINPASTE" : "PASTE"
+        let window = verb == "WINPASTE" ? " \(windowsFocusToken)" : ""
+        clipboardIntent("\(verb) \(token) \(activeClient ? 1 : 0) \(clipboardIntents.inputSequence) \(activeClient ? 0 : NSPasteboard.general.changeCount) \(clipboardIntents.focusEpoch)\(window)")
         return true
     }
     return false
@@ -549,8 +717,7 @@ private func gestureTapCallback(proxy: CGEventTapProxy, type: CGEventType,
                                 event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         gesturePacer.cancel(); pixelScroll.cancel()
-        if activeClient { restoreLocalPointer(); emit("R") }
-        if let tap = gestureTapPort { CGEvent.tapEnable(tap: tap, enable: true) }
+        noteInputTapInterrupted(gesture: true, byUserInput: type == .tapDisabledByUserInput)
         return Unmanaged.passUnretained(event)
     }
     guard checkInputSafety() else { return Unmanaged.passUnretained(event) }
@@ -615,6 +782,7 @@ private func localPointerPosition(_ fraction: Int?,
 }
 
 private func restoreLocalPointer(_ fraction: Int? = nil) {
+    windowsEditKeys.removeAll(); windowsCommandDeferred = false; windowsCommandUsed = false
     let wasRemote = activeClient
     if wiredClipboardEnabled { cancelClipboardShortcut("screen-return") }
     if pointerDetached {
@@ -786,10 +954,23 @@ private func modMask(_ flags: CGEventFlags) -> Int {
     return result
 }
 
-private func sendModifiers(_ flags: CGEventFlags) {
-    let value = modMask(flags)
+// Device-dependent flags distinguish left/right; synthesized events may supply only the aggregate.
+private func windowsMask(_ flags: CGEventFlags) -> Int {
+    let bits: [(CGEventFlags, UInt64, UInt64, Int, Int)] = [
+        (.maskControl, 1, 0x2000, 1, 16), (.maskShift, 2, 4, 2, 32),
+        (.maskAlternate, 0x20, 0x40, 4, 64), (.maskCommand, 8, 0x10, 8, 128)]
+    var mask = 0
+    for (flag, left, right, lbit, rbit) in bits where flags.contains(flag) {
+        if flags.rawValue & right != 0 { mask |= rbit }
+        if flags.rawValue & left != 0 || flags.rawValue & right == 0 { mask |= lbit }
+    }
+    return mask
+}
+private func sendModifiers(_ flags: CGEventFlags, deferCommand: Bool = false) {
+    var value = windowsHIDMode ? windowsMask(flags) : modMask(flags)
+    if deferCommand { value &= ~0x88 }
     if value != lastSentModifiers {
-        emit("C", value, 0)
+        emit(windowsHIDMode ? "U" : "C", value, 0)
         lastSentModifiers = value
     }
 }
@@ -955,6 +1136,33 @@ private func forwardScrollEvent(_ event: CGEvent) {
 // Shared by the physical event tap and a safe synthetic-event unit test.
 // This function only serializes events; it never posts a Quartz keyboard event.
 private func forwardKeyboardEvent(_ type: CGEventType, event: CGEvent, keyCode: Int) {
+    if windowsHIDMode && !rawWindowsShortcuts {
+        let command = event.flags.contains(.maskCommand)
+        if type == .flagsChanged && (keyCode == 54 || keyCode == 55) {
+            if command && !windowsCommandDeferred { windowsCommandUsed = false; windowsCommandDeferred = true }
+            if !command && windowsCommandDeferred {
+                if !windowsCommandUsed { sendModifiers(.maskCommand) }
+                windowsCommandDeferred = false
+            }
+            sendModifiers(event.flags, deferCommand: command); return
+        }
+        if type == .keyDown || type == .keyUp {
+            if type == .keyDown && command { windowsCommandUsed = true }
+            if type == .keyDown && [7,8,9].contains(keyCode) && plainCommand(keyCode, expected: keyCode, flags: event.flags) {
+                windowsEditKeys.insert(keyCode)
+            }
+            if windowsEditKeys.contains(keyCode), let usage = macToHID[keyCode] {
+                sendModifiers(.maskControl)
+                let repeatKey = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                emit("T", usage, type == .keyUp ? 0 : (repeatKey ? 2 : 1))
+                if type == .keyUp {
+                    windowsEditKeys.remove(keyCode)
+                    sendModifiers(event.flags, deferCommand: command)
+                }
+                return
+            }
+        }
+    }
     if keyCode == 57 && (type == .keyDown || type == .keyUp) {
         forwardCapsPhysical(down: type == .keyDown, event: event)
         return
@@ -1144,6 +1352,11 @@ private func entersClientAtEdge(x: CGFloat, dx: Int, bounds: CGRect) -> Bool {
     if targetPositionIsLeft { return dx < 0 && x <= bounds.minX + 4 }
     return dx > 0 && x >= bounds.maxX - 4
 }
+private func rearmInputEdge(x: CGFloat, mouseMoved: Bool, bounds: CGRect) {
+    guard !activeClient, mouseMoved, !inputEdgeArmed else { return }
+    let inside = targetPositionIsLeft ? x >= bounds.minX + 32 : x <= bounds.maxX - 32
+    if inside { inputEdgeArmed = true }
+}
 
 private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType,
                               event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
@@ -1155,16 +1368,7 @@ private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType,
         return Unmanaged.passUnretained(event)
     }
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        cancelFileTransfer()
-        cancelClipboardShortcut("tap-interrupted")
-        // Never leave the remote computer active when the blocking tap
-        // temporarily fails; restore local pointer ownership first.
-        if activeClient {
-            restoreLocalPointer()
-            emit("R")
-            fputs("WiredKVM: HID tap interrupted; returned to MacBook\n", stderr)
-        }
-        if let tap = tapPort { CGEvent.tapEnable(tap: tap, enable: true) }
+        noteInputTapInterrupted(gesture: false, byUserInput: type == .tapDisabledByUserInput)
         return Unmanaged.passUnretained(event)
     }
 
@@ -1250,10 +1454,16 @@ private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType,
         if cancelsFileTransfer(type, event: event) { cancelFileTransfer() }
     }
     // Copy/Cut always reach their application; only remember provenance.
-    if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-        noteCopyOrCut(type, keyCode: keyCode, flags: event.flags)
+    var clipboardFlags = event.flags
+    if activeClient && windowsHIDMode && rawWindowsShortcuts {
+        if clipboardFlags.contains(.maskCommand) { clipboardFlags.insert(.maskAlternate) }
+        else if clipboardFlags.contains(.maskControl) { clipboardFlags.remove(.maskControl); clipboardFlags.insert(.maskCommand) }
     }
-    if type == .keyDown && requestClipboardShortcut(keyCode: keyCode, flags: event.flags,
+    if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+        noteCopyOrCut(type, keyCode: keyCode, flags: clipboardFlags)
+    }
+    if activeClient && windowsHIDMode && type == .keyDown && event.flags.contains(.maskCommand) { windowsCommandUsed = true }
+    if type == .keyDown && requestClipboardShortcut(keyCode: keyCode, flags: clipboardFlags,
         repeatKey: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) { return nil }
     if type == .keyDown && requestFilePaste(keyCode: keyCode, flags: event.flags,
             autorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) {
@@ -1298,7 +1508,10 @@ private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType,
 
     // Move off the configured MacBook edge to enter the remote target.
     // Hold a short cooldown after returning to avoid instant re-entry.
+    rearmInputEdge(x: event.location.x, mouseMoved: type == .mouseMoved,
+                  bounds: CGDisplayBounds(CGMainDisplayID()))
     if !activeClient && mouseType &&
+        inputEdgeArmed &&
         CFAbsoluteTimeGetCurrent() - lastSwitchAt > 0.55 &&
         entersClientAtEdge(x: event.location.x, dx: dx,
                            bounds: CGDisplayBounds(CGMainDisplayID())) {
@@ -1323,6 +1536,10 @@ private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType,
     switch type {
     case .leftMouseDown, .rightMouseDown, .otherMouseDown,
          .leftMouseUp, .rightMouseUp, .otherMouseUp:
+        if windowsHIDMode && !rawWindowsShortcuts && event.flags.contains(.maskCommand) {
+            windowsCommandUsed = true
+            sendModifiers(event.flags)
+        }
         forwardMouseButton(type, event: event)
         return nil
     case .scrollWheel:
@@ -1338,10 +1555,134 @@ private func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType,
 
 // Safe regression paths below never install an EventTap, post OS input, read
 // general clipboard objects, or move either computer's pointer.
+if CommandLine.arguments.contains("--self-test-input-recovery") {
+    var policy = InputTapRecovery()
+    precondition(!policy.observe(.disabled, permitted: false, now: 0) && policy.attempts == 0)
+    precondition(!policy.observe(.disabled, permitted: true, now: 0, authorize: { false }) && policy.attempts == 0)
+    precondition(policy.observe(.disabled, permitted: true, now: 0))
+    precondition(!policy.observe(.disabled, permitted: true, now: 0.49))
+    precondition(policy.observe(.disabled, permitted: true, now: 0.5))
+    precondition(policy.observe(.disabled, permitted: true, now: 1))
+    precondition(!policy.observe(.disabled, permitted: true, now: 100) && policy.exhausted)
+    precondition(!policy.observe(.unavailable, permitted: true, now: 101))
+    _ = policy.observe(.enabled, permitted: true, now: 102)
+    _ = policy.observe(.enabled, permitted: true, now: 106.9)
+    precondition(policy.exhausted)
+    _ = policy.observe(.enabled, permitted: true, now: 107)
+    precondition(policy.attempts == 0)
+    policy.interrupted(byUserInput: true)
+    for time in [108.0, 109, 120] {
+        precondition(!policy.observe(.disabled, permitted: true, now: time) && policy.userDisabled)
+    }
+    _ = policy.observe(.enabled, permitted: true, now: 121)
+    _ = policy.observe(.disabled, permitted: true, now: 121.2)
+    precondition(policy.userDisabled)
+    _ = policy.observe(.enabled, permitted: true, now: 122)
+    _ = policy.observe(.enabled, permitted: true, now: 122.4)
+    precondition(!policy.userDisabled)
+
+    // Real maintenance/callback path with fake tap/permission hooks. No actual
+    // tap is enabled, keyboard event posted or desktop pointer moved.
+    var now = 20.0, enables = 0, gestureEnables = 0, releases = 0
+    var main: InputTapObservation = .enabled
+    var gesture: InputTapObservation = .unavailable
+    var permission = true, secure = false
+    inputSafetyClock = { now }
+    inputMainObservation = { main }; inputGestureObservation = { gesture }
+    inputPermissionQuery = { permission }; inputSecureQuery = { secure }
+    inputMainEnable = { enables += 1; main = .enabled }
+    inputGestureEnable = { gestureEnables += 1; gesture = .enabled }
+    inputSafetyReturn = {
+        releases += 1; activeClient = false; buttons = 0; lastSentModifiers = 0
+        clipboardIntents.paste = nil
+    }
+    inputSafetyMonitoring = true
+    inputSafetyGate = InputSafetyGate(); inputMainRecovery = InputTapRecovery()
+    maintainInputSafety(now: now); now = 20.4; maintainInputSafety(now: now)
+    precondition(inputSafetyGate.allowed)
+    activeClient = true; buttons = 1; lastSentModifiers = 8
+    main = .disabled; now = 21; maintainInputSafety(now: now)
+    precondition(enables == 1 && releases == 1 && !activeClient && !inputEdgeArmed)
+    precondition(buttons == 0 && lastSentModifiers == 0 && !inputSafetyGate.allowed)
+    now = 21.4; maintainInputSafety(now: now)
+    precondition(inputSafetyGate.allowed && releases == 1)
+    activeClient = true; secure = true; main = .disabled
+    now = 22; maintainInputSafety(now: now)
+    precondition(enables == 1 && releases == 2 && inputSafetyGate.block == .secureInput)
+    secure = false; permission = false; now = 23; maintainInputSafety(now: now)
+    precondition(enables == 1 && inputSafetyGate.block == .permissionDenied)
+    permission = true; inputSafetySleeping = true; now = 24; maintainInputSafety(now: now)
+    precondition(enables == 1 && inputSafetyGate.block == .sleeping)
+    inputSafetySleeping = false; inputSafetyInactive = true; now = 25; maintainInputSafety(now: now)
+    precondition(enables == 1 && inputSafetyGate.block == .inactiveSession)
+    inputSafetyInactive = false
+    let event = CGEvent(source: nil)!, proxy = CGEventTapProxy(bitPattern: 1)!
+    _ = eventTapCallback(proxy: proxy, type: .tapDisabledByUserInput, event: event, refcon: nil)
+    precondition(enables == 1 && inputMainRecovery.userDisabled)
+    // Sleep/wake must not override an explicit user-input disable.
+    inputSafetySleeping = true; now = 26; maintainInputSafety(now: now)
+    inputSafetySleeping = false; now = 27; maintainInputSafety(now: now)
+    precondition(enables == 1 && !inputSafetyGate.allowed)
+    main = .enabled; now = 28; maintainInputSafety(now: now)
+    now = 28.4; maintainInputSafety(now: now)
+    now = 28.8; maintainInputSafety(now: now)
+    precondition(inputSafetyGate.allowed && !inputMainRecovery.userDisabled && !inputEdgeArmed)
+    let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+    rearmInputEdge(x: targetPositionIsLeft ? 2 : 798, mouseMoved: true, bounds: bounds)
+    precondition(!inputEdgeArmed)
+    rearmInputEdge(x: 400, mouseMoved: false, bounds: bounds); precondition(!inputEdgeArmed)
+    rearmInputEdge(x: 400, mouseMoved: true, bounds: bounds); precondition(inputEdgeArmed)
+    inputGestureWanted = true; now = 29.2; maintainInputSafety(now: now)
+    precondition(inputSafetyGate.allowed && inputGestureState() == "degraded" && gestureEnables == 0)
+    gesture = .disabled; now = 30; maintainInputSafety(now: now)
+    precondition(gestureEnables == 1 && inputSafetyGate.allowed && inputGestureState() == "ready")
+    // A missed optional-tap callback must release before the successful repair
+    // in this same maintenance pass; recovery must not preserve a stale drag.
+    activeClient = true; gesture = .disabled; now = 30.8; maintainInputSafety(now: now)
+    precondition(!activeClient && releases == 3 && gestureEnables == 2 && !inputSafetyGate.allowed)
+    now = 31.2; maintainInputSafety(now: now)
+    precondition(inputSafetyGate.allowed)
+    activeClient = true
+#if WK_PIXEL_SCROLL
+    _ = gestureTapCallback(proxy: proxy, type: .tapDisabledByUserInput, event: event, refcon: nil)
+    precondition(!activeClient && inputGestureRecovery.userDisabled && gestureEnables == 2)
+    gesture = .disabled; now = 32; maintainInputSafety(now: now)
+    precondition(gestureEnables == 2 && inputGestureState() == "degraded")
+#endif
+    inputGestureWanted = false
+    precondition(inputGestureState() == "notRequired")
+    print("CAPTURE_INPUT_RECOVERY_PASS missed_callback=true bounded_retry=true user_disable_latched=true protected_no_repair=true edge_rearm=true optional_gesture=true no_OS_input_posted=true")
+    exit(0)
+}
+if CommandLine.arguments.contains("--self-test-input-state-reporting") {
+    let identity = InputCaptureIdentity(pid: 123, birthSeconds: 456, birthMicroseconds: 789)
+    var reporter = InputStateReporter(identity: identity)
+    precondition(reporter.line(main: "settling", gesture: "notRequired", now: 10) ==
+        "WK_INPUT_STATE_V1 123 456 789 1 settling notRequired")
+    precondition(reporter.line(main: "settling", gesture: "notRequired", now: 10.9) == nil)
+    precondition(reporter.line(main: "settling", gesture: "notRequired", now: 11) ==
+        "WK_INPUT_STATE_V1 123 456 789 2 settling notRequired")
+    precondition(reporter.line(main: "secureInput", gesture: "degraded", now: 11.1) ==
+        "WK_INPUT_STATE_V1 123 456 789 3 secureInput degraded")
+    precondition(reporter.line(main: "secureInput", gesture: "degraded", now: 11.2) == nil)
+    precondition(reporter.line(main: "ready", gesture: "ready", now: 11.3) ==
+        "WK_INPUT_STATE_V1 123 456 789 4 ready ready")
+    precondition(reporter.line(main: "ready", gesture: "ready", now: 12.4) ==
+        "WK_INPUT_STATE_V1 123 456 789 5 ready ready")
+    var starts = 0
+    beginInputStateReporting(identity: nil, started: { starts += 1 })
+    precondition(starts == 1 && inputStateReporter == nil)
+    beginInputStateReporting(identity: identity, started: { starts += 1 })
+    precondition(starts == 2 && inputStateReporter != nil)
+    guard let actualIdentity = InputCaptureIdentity.current() else { preconditionFailure("process identity unavailable") }
+    precondition(actualIdentity.pid > 0 && actualIdentity.birthSeconds > 0 && actualIdentity.birthMicroseconds < 1_000_000)
+    print("CAPTURE_INPUT_STATE_PASS identity=true exact_fields=true transitions=true heartbeat=true monotonic_sequence=true no_OS_input_posted=true")
+    exit(0)
+}
 if CommandLine.arguments.contains("--self-test-input-safety") {
     // No EventTap, USB, pointer warp, keyboard posting or general clipboard.
     for reason in [InputSafetyBlock.sleeping, .inactiveSession, .secureInput,
-                   .disabledTap] {
+                   .permissionDenied, .disabledTap, .tapUnavailable] {
         var gate = InputSafetyGate()
         gate.update(nil, now: 10); precondition(!gate.allowed)
         gate.update(nil, now: 10.4); precondition(gate.allowed)
@@ -1829,6 +2170,26 @@ if CommandLine.arguments.contains("--self-test") {
 
 // Test actual keyboard event serialization without posting ANY OS input.
 // Validate the source of D/E/Fn/F1 and a Control+Command+A sequence safely.
+if CommandLine.arguments.contains("--self-test-windows-shortcuts") {
+    precondition(windowsHIDMode)
+    let source = CGEventSource(stateID: .privateState)
+    func sample(_ code: Int, _ type: CGEventType, _ flags: CGEventFlags) {
+        let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: type != .keyUp)!
+        event.type = type; event.flags = flags
+        forwardKeyboardEvent(type, event: event, keyCode: code)
+    }
+    precondition(windowsMask(CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x40)) == 64)
+    precondition(windowsMask(CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x2000)) == 16)
+    lastSentModifiers = 0
+    sample(55, .flagsChanged, .maskCommand)
+    for key in [8,7,9,0] {
+        sample(key, .keyDown, .maskCommand)
+        sample(key, .keyUp, .maskCommand)
+    }
+    sample(55, .flagsChanged, [])
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--self-test-key-events") {
     physicalFnDown = false
     lastSentModifiers = 0
@@ -1976,6 +2337,7 @@ guard let tap = CGEvent.tapCreate(
 tapPort = tap
 #if WK_PIXEL_SCROLL
 if desktopAbsoluteMode && !iphoneHIDMode {
+    inputGestureWanted = true
     pointingSource.refresh()
     nativeInputPolicy.refresh()
     if wiredInputEnabled && nativeInputPolicy.pixelEnabled { pixelScroll.start() }
@@ -1994,8 +2356,9 @@ let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
 CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
 CGEvent.tapEnable(tap: tap, enable: true)
 
+beginInputStateReporting(identity: InputCaptureIdentity.current())
 inputSafetyMonitoring = true
-checkInputSafety()
+maintainInputSafety()
 let inputSafetyNotifications: [NSObjectProtocol] = [
     (NSWorkspace.willSleepNotification, 0), (NSWorkspace.didWakeNotification, 1),
     (NSWorkspace.sessionDidResignActiveNotification, 2),
@@ -2007,7 +2370,7 @@ let inputSafetyNotifications: [NSObjectProtocol] = [
         if action == 1 { inputSafetySleeping = false }
         if action == 2 { inputSafetyInactive = true }
         if action == 3 { inputSafetyInactive = false }
-        checkInputSafety()
+        maintainInputSafety()
     }
 }
 
@@ -2023,7 +2386,7 @@ let linkTimer = DispatchSource.makeTimerSource(queue: .main)
 linkTimer.schedule(deadline: .now() + .milliseconds(100),
                    repeating: .milliseconds(100), leeway: .milliseconds(20))
 linkTimer.setEventHandler {
-    checkInputSafety(); checkLinkWatchdog(); clipboardTimeout()
+    maintainInputSafety(); checkLinkWatchdog(); clipboardTimeout()
 #if WK_PIXEL_SCROLL
     if desktopAbsoluteMode && !iphoneHIDMode { pointingSource.refresh(); refreshNativeInputPolicy() }
 #endif
@@ -2043,7 +2406,7 @@ DispatchQueue.global(qos: .userInitiated).async {
             DispatchQueue.main.async { lastLinkSignal = CFAbsoluteTimeGetCurrent() }
         } else if pieces.count == 3 && pieces[0] == "CLIPBOARD" {
             let operation = String(pieces[1]), token = String(pieces[2])
-            if ["ROUTE", "RESULT", "CANCEL", "STATE"].contains(operation) {
+            if ["ROUTE", "RESULT", "CANCEL", "STATE", "WINDOW"].contains(operation) {
                 DispatchQueue.main.async { receiveClipboardControl(operation, token: token) }
             }
         } else if command == "FILE BUSY 1" {

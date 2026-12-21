@@ -49,6 +49,8 @@ const char *wk_kind_name(wk_kind_t e)
     case WK_EVENT_CLIENT_STATUS: return "S";
     case WK_EVENT_ABSOLUTE_MOVE: return "A";
     case WK_EVENT_ABSOLUTE_CAPABILITY: return "Q";
+    case WK_EVENT_TARGET_PROFILE: return "O";
+    case WK_EVENT_HID_MODIFIERS: return "U";
     }
     return "?";
 }
@@ -123,6 +125,14 @@ static wk_error_t parse_line(char *line, wk_event_t *event)
     } else if (!strcmp(fields[2], "C")) {
         kind = WK_EVENT_MODIFIERS;
         if (a < 0 || a > 31 || b) return WK_ERR_RANGE;
+#ifdef WK_CH32_CROSS_PLATFORM
+    } else if (!strcmp(fields[2], "O")) {
+        kind = WK_EVENT_TARGET_PROFILE;
+        if ((a != 1 && a != 2) || b) return WK_ERR_RANGE;
+    } else if (!strcmp(fields[2], "U")) {
+        kind = WK_EVENT_HID_MODIFIERS;
+        if (a < 0 || a > 255 || b) return WK_ERR_RANGE;
+#endif
     } else if (!strcmp(fields[2], "T")) {
         kind = WK_EVENT_KEY_TRANSITION;
         // a = USB keyboard usage; b = 0 up, 1 down, 2 autorepeat.

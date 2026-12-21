@@ -106,6 +106,41 @@ def check_preflight(stage,plan):
     if not p.exists():raise ValueError('successful launchd preflight required before handoff')
     result=read(p)
     if not result.get('ready') or not result.get('temporaryJobRemoved') or result.get('program')!=str(BASE/FILES[0]) or result.get('programSHA256')!=plan['newFiles'][FILES[0]] or result.get('configSHA256')!=plan['newFiles']['config.txt'] or result.get('planSHA256')!=sha(stage/'plan.json') or not 0<=time.time()-result.get('timeUnix',0)<=900:raise ValueError('launchd preflight is failed, stale or for another candidate')
+def fresh_input_status(path,not_before_ms,*,now_ms=None):
+    """A historic startup log or a live process is not current input readiness."""
+    try:
+        if path.is_symlink() or path.stat().st_size>4096:return None
+        text=path.read_text(encoding='utf-8')
+    except (OSError,UnicodeError):return None
+    values={}
+    for line in text.splitlines():
+        if '=' not in line:return None
+        key,value=line.split('=',1)
+        if key in values:return None
+        values[key]=value
+    if set(values)!={'time_ms','status','detail','input_state','gesture_state'}:return None
+    if re.fullmatch(r'[0-9]{1,16}',values['time_ms']) is None:return None
+    stamp=int(values['time_ms']);now_ms=int(time.time()*1000) if now_ms is None else now_ms
+    if stamp<not_before_ms or not 0<=now_ms-stamp<=3000:return None
+    if values['status']!='running' or values['input_state']!='ready':return None
+    if values['gesture_state'] not in {'unknown','notRequired','ready','degraded'}:return None
+    return values
+def installed_launchd_identity(info,identity):
+    """Bind the receipt to this exact loaded job, executable and config."""
+    def field(name):
+        matches=re.findall(r'^\s*'+re.escape(name)+r' = (.+)$',info,re.M)
+        if len(matches)!=1:raise RuntimeError('new launchd '+name+' unavailable or ambiguous')
+        return matches[0]
+    if field('path')!=str(PLIST) or field('state')!='running' or field('program')!=str(BASE/FILES[0]):
+        raise RuntimeError('launchd job identity mismatch')
+    blocks=re.findall(r'^\s*arguments = \{\n(.*?)^\s*\}',info,re.M|re.S)
+    if len(blocks)!=1 or [line.strip() for line in blocks[0].splitlines() if line.strip()]!=[str(BASE/FILES[0]),'run',str(BASE/'config.txt')]:
+        raise RuntimeError('launchd config identity mismatch')
+    pid=field('pid')
+    if re.fullmatch(r'[0-9]+',pid) is None:raise RuntimeError('new launchd PID unavailable')
+    current=identity(int(pid))
+    if not current or current[3]!=str(BASE/FILES[0]):raise RuntimeError('launchd process identity mismatch')
+    return current
 def preflight(stage):
     plan=read(stage/'plan.json');verify(stage,plan);identity=identity_reader()
     if identity(plan['active']['pid'])!=plan['active']['identity']:raise ValueError('active supervisor changed; current runtime retained')
@@ -161,17 +196,19 @@ def install(stage):
         while identity(old[0])==old and time.monotonic()<deadline:time.sleep(.05)
         if identity(old[0])==old:raise RuntimeError('old supervisor did not exit; no force kill')
         subprocess.run(['/bin/launchctl','enable',service_name],check=True)
+        not_before_ms=int(time.time()*1000)
         subprocess.run(['/bin/launchctl','bootstrap',domain,str(PLIST)],check=True);started=True
         deadline=time.monotonic()+30
         while time.monotonic()<deadline:
-            status=state/'status.txt';log=state/'control.log'
-            if status.exists() and 'status=running' in status.read_text() and log.exists() and 'CH32_INPUT_READY' in log.read_text():
-                info=subprocess.check_output(['/bin/launchctl','print',service_name],text=True)
-                match=re.search(r'^\s*pid = (\d+)',info,re.M)
-                if not match:raise RuntimeError('new launchd PID unavailable')
-                current=identity(int(match.group(1)))
-                if not current or current[3]!=str(BASE/FILES[0]):raise RuntimeError('launchd process identity mismatch')
+            status=state/'status.txt'
+            if fresh_input_status(status,not_before_ms) is not None:
+                info=subprocess.check_output(['/bin/launchctl','print',service_name],text=True,timeout=5)
+                current=installed_launchd_identity(info,identity)
+                # The input gate can close while launchctl/libproc are queried.
+                ready=fresh_input_status(status,not_before_ms)
+                if ready is None:time.sleep(.1);continue
                 result={'installed':True,'identity':current,'config':str(BASE/'config.txt'),'state':str(state),'inputReady':True,
+                        'inputState':ready['input_state'],'gestureState':ready['gesture_state'],'statusTimeMs':int(ready['time_ms']),
                         'physicalRebootTested':False,'sleepWakeTested':False,'firmwareChanged':False,'targetInstallation':False}
                 save(stage/'installed.json',result);print(json.dumps(result));return
             time.sleep(.1)

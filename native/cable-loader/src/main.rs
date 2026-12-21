@@ -1,7 +1,10 @@
-use std::{ffi::{CString,CStr},fs::File,io::{Read,Write,ErrorKind},os::fd::FromRawFd,path::Path,
+#[cfg(target_os="macos")]
+use std::{ffi::{CStr,CString}, os::fd::FromRawFd};
+use std::{fs::File,io::{Read,Write,ErrorKind},path::Path,
           thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use wiredkvm_cable_image::*;
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
+#[cfg(target_os="macos")]
 extern "C" {fn wk_image_path(out:*mut i8,n:usize)->i32;fn wk_image_open(path:*const i8)->i32;}
 fn read_asset(path:&Path)->Result<Vec<u8>> {
     let mut file=File::open(path)?;let mut bytes=Vec::new();Read::by_ref(&mut file).take(u64::from(CAPACITY)+1).read_to_end(&mut bytes)?;
@@ -35,7 +38,7 @@ const RECOVERY_POLL:Duration=Duration::from_millis(20);
 
 /// Finish every submitted cell's response before allowing another command.
 /// A valid Storage reply is retained while later cells in that window drain.
-fn transact(file:&mut File,cells:&[[u8;CELL]],session:Option<u64>,last:u32,want:Code)->Result<Reply> {
+fn transact(file:&mut (impl Read + Write),cells:&[[u8;CELL]],session:Option<u64>,last:u32,want:Code)->Result<Reply> {
     let replies=exchange(file,cells)?;
     let mut failure=None;
     for (cell,reply) in cells.iter().zip(&replies) {
@@ -64,14 +67,14 @@ fn transact(file:&mut File,cells:&[[u8;CELL]],session:Option<u64>,last:u32,want:
     let reply=*replies.last().ok_or("missing program reply")?;
     if reply.next!=last{return Err("program offset mismatch".into());}Ok(reply)
 }
-fn exchange(file:&mut File,cells:&[[u8;CELL]])->Result<Vec<Reply>> {
+fn exchange(file:&mut (impl Read + Write),cells:&[[u8;CELL]])->Result<Vec<Reply>> {
     exchange_until(file,cells,Instant::now()+IO_TIMEOUT)
 }
-fn exchange_until(file:&mut File,cells:&[[u8;CELL]],deadline:Instant)->Result<Vec<Reply>> {
+fn exchange_until(file:&mut (impl Read + Write),cells:&[[u8;CELL]],deadline:Instant)->Result<Vec<Reply>> {
     let responses=exchange_bytes_until(file,cells,deadline)?;
     responses.iter().map(|b|Reply::decode(b).ok_or_else(||"invalid program acknowledgement".into())).collect()
 }
-fn exchange_bytes_until(file:&mut File,cells:&[[u8;CELL]],deadline:Instant)->Result<Vec<[u8;CELL]>> {
+fn exchange_bytes_until(file:&mut (impl Read + Write),cells:&[[u8;CELL]],deadline:Instant)->Result<Vec<[u8;CELL]>> {
     let bytes:Vec<u8>=cells.iter().flatten().copied().collect();let mut written=0;let mut incoming=Vec::new();
     let mut responses=Vec::new();let mut buffer=[0;CELL*16];
     while written<bytes.len()||responses.len()<cells.len() {
@@ -95,12 +98,19 @@ fn zero_cell(operation:u8)->[u8;CELL] {
     Frame{operation,session:0,offset:0,total:0,checksum:0,body:&[]}.encode().unwrap()
 }
 fn idle(reply:&Reply)->bool {reply.session==0&&reply.next==0&&reply.total==0&&reply.checksum==0}
-fn query(file:&mut File)->Result<Reply> {query_until(file,Instant::now()+IO_TIMEOUT)}
-fn query_until(file:&mut File,deadline:Instant)->Result<Reply> {
+fn query(file:&mut (impl Read + Write))->Result<Reply> {query_until(file,Instant::now()+IO_TIMEOUT)}
+fn query_until(file:&mut (impl Read + Write),deadline:Instant)->Result<Reply> {
     let reply=exchange_until(file,&[zero_cell(QUERY)],deadline)?[0];
     if reply.code==Code::Unavailable && !idle(&reply){return Err("invalid unavailable snapshot".into());}
     Ok(reply)
 }
+#[cfg(target_os="windows")]
+fn open_port(port:Option<&str>)->Result<wiredkvm_windows_usb::Port> {
+    use wiredkvm_windows_usb::{Device,Role};
+    if port.is_some() {return Err("Windows uses USB identity discovery; a COM name alone is insufficient".into());}
+    Ok(Device::discover(Role::Controller)?.open_files()?)
+}
+#[cfg(target_os="macos")]
 fn open_port(port:Option<&str>)->Result<File> {
     let path=if let Some(p)=port{p.to_owned()}else{
         let mut p=[0i8;256];if unsafe{wk_image_path(p.as_mut_ptr(),p.len())}!=1{return Err("one verified CH32 host file port is required".into());}
@@ -109,8 +119,8 @@ fn open_port(port:Option<&str>)->Result<File> {
     let p=CString::new(path)?;let fd=unsafe{wk_image_open(p.as_ptr())};if fd<0{return Err("verified program port unavailable or already owned".into());}
     Ok(unsafe{File::from_raw_fd(fd)})
 }
-fn diagnostic(file:&mut File)->Result<[u32;DIAGNOSTIC_WORDS]> {diagnostic_until(file,Instant::now()+IO_TIMEOUT)}
-fn diagnostic_until(file:&mut File,deadline:Instant)->Result<[u32;DIAGNOSTIC_WORDS]> {
+fn diagnostic(file:&mut (impl Read + Write))->Result<[u32;DIAGNOSTIC_WORDS]> {diagnostic_until(file,Instant::now()+IO_TIMEOUT)}
+fn diagnostic_until(file:&mut (impl Read + Write),deadline:Instant)->Result<[u32;DIAGNOSTIC_WORDS]> {
     let ack=exchange_bytes_until(file,&[zero_cell(DIAGNOSTIC)],deadline)?;
     let d=decode_diagnostic(&ack[0]).ok_or("RAM diagnostic unsupported or incomplete")?;
     println!("CABLE_RAM_STATUS version={} ready={} stage={} fault_offset={} expected={} actual={} clock={} ctrl={:#x} timing={:#x} latency={:#x} cmd1={:#x} mr0={:#x} mr2={:#x} mr4={:#x} blocks={} extra_register={:#x}",
@@ -121,7 +131,7 @@ fn recovery_supported(d:&[u32;DIAGNOSTIC_WORDS])->Result<()> {
     if d[1]!=0||!matches!(d[2],1|2|4|5){return Err("RAM recovery unavailable or budget exhausted; input remains active".into());}
     Ok(())
 }
-fn recover(file:&mut File,attempts:&mut usize)->Result<()> {
+fn recover(file:&mut (impl Read + Write),attempts:&mut usize)->Result<()> {
     while *attempts<MAX_RECOVERIES as usize {
         let d=diagnostic(file)?;
         if d[0]>=3&&d[1]==1&&d[2]==3 {
@@ -154,7 +164,7 @@ fn recover(file:&mut File,attempts:&mut usize)->Result<()> {
     }
     Err("RAM recovery attempts exhausted; input remains active".into())
 }
-fn upload(file:&mut File,a:&[u8],session:u64)->Result<()> {
+fn upload(file:&mut (impl Read + Write),a:&[u8],session:u64)->Result<()> {
     let total=a.len() as u32;let checksum=crc32(a);
     let frame=|operation,offset,body|Frame{operation,session,offset,total,checksum,body}.encode().unwrap();
     transact(file,&[frame(BEGIN,0,&[])],Some(session),0,Code::Accepted)?;
@@ -165,7 +175,7 @@ fn upload(file:&mut File,a:&[u8],session:u64)->Result<()> {
     }
     transact(file,&[frame(FINISH,total,&[])],Some(session),total,Code::Sealed)?;Ok(())
 }
-fn load_on_port(file:&mut File,a:&[u8])->Result<()> {
+fn load_on_port(file:&mut (impl Read + Write),a:&[u8])->Result<()> {
     let total=a.len() as u32;let checksum=crc32(a);let mut attempts=0;
     let started=Instant::now();
     let nonce=(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64).max(1);
@@ -213,7 +223,7 @@ fn run()->Result<()> {
 }
 fn main(){if let Err(e)=run(){eprintln!("CABLE_IMAGE_ERROR {e}");std::process::exit(1);}}
 
-#[cfg(test)]
+#[cfg(all(test,target_os="macos"))]
 mod tests {
     use super::*;
     use std::os::{fd::IntoRawFd,unix::net::UnixStream};

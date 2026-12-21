@@ -5,14 +5,12 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD="${WK_BUILD_DIR:?Set an isolated completed GUI build directory}"
 RUNTIME="$BUILD/capacity-runtime"
 mkdir -p "$RUNTIME"
-SOURCES=()
-for file in WKClipboardProtocol WKOnboarding WKFnKey WKScrollRelay WKGestureRelay WKClipboardContent WKClipboardTransport WKFilePortal WKStreamFiles WKClipboardSelfTest WKFilePipelineSelfTest WKOnDemandClipboard WKCompanionInstall WiredKVMCompanion; do
-    SOURCES+=("$ROOT/host/clipboard/$file.swift")
-done
+source "$ROOT/scripts/clipboard_build_inputs.sh"
 for arch in arm64 x86_64; do
+    wk_clipboard_inputs "$ROOT" "$BUILD" "$arch"
     /usr/bin/swiftc -D WK_CH32_TEST -O -parse-as-library -module-cache-path "$BUILD/swift-cache" \
         -target "$arch-apple-macosx13.0" -framework AppKit -framework IOKit \
-        "${SOURCES[@]}" "$ROOT/host/gui/WiredKVMClipboard.swift" "$ROOT/host/ch32v407_host.swift" \
+        "${WK_CLIP_SOURCES[@]}" "${WK_CLIP_LINK[@]}" "$ROOT/host/gui/WiredKVMClipboard.swift" "$ROOT/host/WKMicrophonePresence.swift" "$ROOT/host/ch32v407_host.swift" \
         -o "$BUILD/capacity-ch32-host-$arch"
 done
 /usr/bin/lipo -create "$BUILD/capacity-ch32-host-arm64" "$BUILD/capacity-ch32-host-x86_64" \

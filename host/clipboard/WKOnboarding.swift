@@ -26,6 +26,7 @@ enum WKUSBDiscovery {
     struct Port: Equatable {
         let path: String, serial: String
         let product: Int, interface: Int
+        var registryID: UInt64? = nil // Exact IF7 instance, changes on re-enumeration.
         var rate: Rate = .unknown
         var role: String { product == 0x4070 ? "host" : "target" }
         // CDC ACM is a two-interface function. macOS can publish the serial
@@ -37,11 +38,52 @@ enum WKUSBDiscovery {
             ((vendor == 0x1a86 && product == 0x4070 && (0...3).contains(interface)) ||
              (targetIdentities.contains { $0.vendor == vendor && $0.product == product } && [3, 4].contains(interface)))
     }
-    static func ports() -> [Port] {
+    static func acceptsVendorFile(vendor: Int?, product: Int?, revision: Int?, manufacturer: String?,
+                                  name: String?, serial: String?, interface: Int?, usbClass: Int?,
+                                  subclass: Int?, proto: Int?) -> Bool {
+        vendor == 0x05ac && product == 0x0265 && revision == 0x026e &&
+        manufacturer == "WiredKVM Prototype" && name == "WiredKVM CH32 Target" && serial == "CH32V407-DoNotShip" &&
+        interface == 7 && usbClass == 0xff && subclass == 0x57 && proto == 2
+    }
+    static func vendorFilePort(_ entry: io_registry_entry_t) -> Port? {
+        func property(_ service: io_registry_entry_t, _ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        guard IOObjectConformsTo(entry, "IOUSBHostInterface") != 0,
+              property(entry, "bInterfaceNumber") as? Int == 7 else { return nil }
+        var parent: io_registry_entry_t = 0
+        guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(parent) }
+        guard IOObjectConformsTo(parent, "IOUSBHostDevice") != 0,
+              let serial = property(parent, "USB Serial Number") as? String,
+              let product = property(parent, "idProduct") as? Int,
+              acceptsVendorFile(vendor: property(parent, "idVendor") as? Int, product: product,
+                                revision: property(parent, "bcdDevice") as? Int, manufacturer: property(parent, "USB Vendor Name") as? String,
+                                name: property(parent, "USB Product Name") as? String, serial: serial, interface: 7,
+                                usbClass: property(entry, "bInterfaceClass") as? Int,
+                                subclass: property(entry, "bInterfaceSubClass") as? Int,
+                                proto: property(entry, "bInterfaceProtocol") as? Int) else { return nil }
+        var id: UInt64 = 0
+        guard IORegistryEntryGetRegistryEntryID(entry, &id) == KERN_SUCCESS else { return nil }
+        return Port(path: "wiredkvm-if7://" + String(id), serial: serial, product: product, interface: 7, registryID: id,
+                    rate: Rate(deviceProperty: property(parent, "Device Speed") as? Int))
+    }
+    private static func vendorFilePorts() -> [Port] {
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOSerialBSDServiceValue), &iterator) == KERN_SUCCESS else { return [] }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostInterface"), &iterator) == KERN_SUCCESS else { return [] }
         defer { IOObjectRelease(iterator) }
         var found: [Port] = []
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            if let port = vendorFilePort(entry) { found.append(port) }
+            IOObjectRelease(entry)
+        }
+        return found
+    }
+    static func ports() -> [Port] {
+        var found = vendorFilePorts()
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOSerialBSDServiceValue), &iterator) == KERN_SUCCESS else { return found }
+        defer { IOObjectRelease(iterator) }
         while true {
             let entry = IOIteratorNext(iterator); if entry == 0 { break }
             defer { IOObjectRelease(entry) }

@@ -37,10 +37,10 @@ def main():
     crate = ROOT / 'native/transfer-tree'
     state_crate = ROOT / 'native/clipboard-state'
     names=['WKClipboardProtocol','WKOnboarding','WKFnKey','WKScrollRelay','WKGestureRelay','WKInputRelay',
-           'WKClipboardContent','WKClipboardTransport','WKFilePortal','WKStreamFiles','WKTransferTree','WKClipboardState','WKClipboardBundle',
+           'WKClipboardContent','WKClipboardTransport','WKFilePortal','WKStreamFiles','WKUSBFileStream','WKTransferTree','WKClipboardState','WKClipboardBundle',
            'WKFilePipelineSelfTest','WKFilePortalSelfTest','WKOnDemandClipboard','WiredKVMCompanion']
     sources=[ROOT/'host/clipboard'/(name+'.swift') for name in names]
-    sources += [ROOT/'tests/ch32v407_stream_test.swift',ROOT/'tests/collection_transfer_selftest.swift']
+    sources += [ROOT/'tests/ch32v407_stream_test.swift',ROOT/'tests/collection_transfer_selftest.swift', ROOT/'tests/usb_file_stream_selftest.swift']
     inputs=sources+list((crate/'src').glob('*'))+list((crate/'include').glob('*'))+[crate/'build.rs',crate/'Cargo.toml',crate/'Cargo.lock']
     inputs += [state_crate/p for p in ['Cargo.toml','Cargo.lock','src/lib.rs','include/clipboard_state.h',
                                        'include/module.modulemap','tests/state.rs','tests/swift_abi.swift']]
@@ -67,6 +67,7 @@ def main():
          '-module-cache-path',cache,'-I',crate/'include','-I',state_crate/'include','-framework','AppKit','-framework','IOKit',
          '-lcompression','-import-objc-header','tests/ch32v407_sim.h',*sources,*objects,
          rust_target/'release/libwiredkvm_transfer_tree.a',rust_target/'release/libwiredkvm_clipboard_state.a','-o',binary],'swift-build.log')
+    run([binary,'--usb-file-stream'],'usb-file-stream.log')
     run([binary,'--collections','--json',out/'collections.json'],'collections.log')
     run([binary,'--result',out/'single-file.json'],'single-file.log')
     run([binary,'--io-benchmark','--io-benchmark-result',out/'short-write-benchmark.json'],'short-write-benchmark.log')

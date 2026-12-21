@@ -31,3 +31,8 @@ python3 scripts/build_microphone_app.py --output build/mic-recovery/book-v2
 ```
 
 以上命令不会更新登录项，也不会刷写开发板。实际共享需要开发板已运行兼容的 USB 麦克风固件。离线测试使用 `firmware/ch32v407/microphone.c` 验证音频包和缓冲逻辑。
+
+## 配套构建
+
+- 生成 CH32V467 固件时，在 [跨系统固件构建命令](../../windows/README.md) 中保留 `--cross-platform` 和 `--bulk-continuous-out`，加上 `--usb-microphone`。只有实验室测试音版本才加 `--mic-test-tone`，该版本生成 1 kHz 音调，不采集人声。
+- 用 `scripts/build_portable_companion.py` 构建线内应用时保留 `--progressive-portal`，再用 `scripts/build_portable_media.py` 生成只读盘。给 `scripts/build_portable_host.py` 传入 `--microphone-build build/mic-recovery/book-v2`，将已验证的麦克风应用打入 Book 运行包。每次构建使用新的输出目录，保留上一版以便回退。

@@ -380,7 +380,10 @@ static void raw_probe_input_test(const uint8_t *pressure){
     puts("BULK_PROBE_INPUT_PASS real_generated_callbacks=true keyboard_two_four_fingers_progress=true no_filesystem=true physicalUSB=false");
 }
 #endif
-int main(void){
+#ifdef WK_CH32_CROSS_PLATFORM
+#include "test_cross_target.h"
+#endif
+int main(int argc,char **argv){
     handles[0]=&usbhs1d_handle;handles[1]=&usbhs2d_handle;mock_usb2.MIS_ST=USBHS_UDMS_SIE_FREE;
     wk407_init(&bridge);
 #ifdef WK_RAM_SETUP
@@ -389,6 +392,11 @@ int main(void){
     wk_setup_init(&setup,NULL,NULL);
 #endif
     wkmt2_profile_reset();
+#ifdef WK_CH32_CROSS_PLATFORM
+    if(argc==2&&!strcmp(argv[1],"--cross-platform")){cross_target_test();return 0;}
+#else
+    (void)argc;(void)argv;
+#endif
 #ifdef WK_BULK_BATCH_TEST
     for(mock_speed=1;mock_speed<=USB_SPEED_HIGH;mock_speed++) {
         reset_cb(handles[0],0);reset_cb(handles[1],0);

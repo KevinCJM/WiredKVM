@@ -1,0 +1,15 @@
+[package]
+name = "wiredkvm-windows-clipboard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wiredkvm-clipboard-state = { path = "../../native/clipboard-state" }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+png = "0.17"
+
+[features]
+cross-os-interop-test = []

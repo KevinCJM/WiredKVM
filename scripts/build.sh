@@ -14,24 +14,12 @@ if [[ "$MODE" == companion ]]; then
         "$ROOT/host/clipboard/WKCompanionInstall.swift" "$ROOT/tests/companion_install_selftest.swift" \
         -o "$BUILD_DIR/companion-install-selftest"
     "$BUILD_DIR/companion-install-selftest"
-    SOURCES=("$ROOT/host/clipboard/WKClipboardProtocol.swift"
-        "$ROOT/host/clipboard/WKOnboarding.swift"
-        "$ROOT/host/clipboard/WKFnKey.swift"
-        "$ROOT/host/clipboard/WKScrollRelay.swift"
-        "$ROOT/host/clipboard/WKGestureRelay.swift"
-        "$ROOT/host/clipboard/WKStreamFiles.swift"
-        "$ROOT/host/clipboard/WKClipboardContent.swift"
-        "$ROOT/host/clipboard/WKClipboardTransport.swift"
-        "$ROOT/host/clipboard/WKFilePortal.swift"
-        "$ROOT/host/clipboard/WKClipboardSelfTest.swift"
-        "$ROOT/host/clipboard/WKFilePipelineSelfTest.swift"
-        "$ROOT/host/clipboard/WKOnDemandClipboard.swift"
-        "$ROOT/host/clipboard/WKCompanionInstall.swift"
-        "$ROOT/host/clipboard/WiredKVMCompanion.swift")
+    source "$ROOT/scripts/clipboard_build_inputs.sh"
     for arch in arm64 x86_64; do
+        wk_clipboard_inputs "$ROOT" "$BUILD_DIR" "$arch"
         /usr/bin/swiftc -module-cache-path "$BUILD_DIR/swift-cache" -O -parse-as-library \
-            -target "$arch-apple-macosx13.0" -framework AppKit -framework IOKit -lcompression \
-            "${SOURCES[@]}" -o "$BUILD_DIR/wiredkvm-companion-$arch"
+            -target "$arch-apple-macosx13.0" -framework AppKit -framework IOKit \
+            "${WK_CLIP_SOURCES[@]}" "${WK_CLIP_LINK[@]}" -o "$BUILD_DIR/wiredkvm-companion-$arch"
     done
     /usr/bin/lipo -create "$BUILD_DIR/wiredkvm-companion-arm64" \
         "$BUILD_DIR/wiredkvm-companion-x86_64" -output "$BUILD_DIR/wiredkvm-companion"
@@ -92,7 +80,7 @@ if [[ "$MODE" == gui ]]; then
         "$ROOT/native/wiredkvm.cpp" -o "$BUILD_DIR/wiredkvm-native-$OTHER_ARCH"
     /usr/bin/swiftc -module-cache-path "$BUILD_DIR/swift-cache" -O -target "$OTHER_ARCH-apple-macosx13.0" \
         -framework ApplicationServices -framework Cocoa -framework IOKit \
-        -D WK_PIXEL_SCROLL "$BUILD_DIR/capture-source/main.swift" \
+        -D WK_PIXEL_SCROLL -D WK_RAW_TOUCH "$ROOT/host/WKRawTouch.swift" "$BUILD_DIR/capture-source/main.swift" \
         "$ROOT/host/clipboard/WKScrollRelay.swift" "$ROOT/host/clipboard/WKGestureRelay.swift" \
         "$ROOT/host/WKPointingSource.swift" -lcompression -o "$BUILD_DIR/macos-capture-$OTHER_ARCH"
     /usr/bin/lipo -create "$BUILD_DIR/wiredkvm-native" \
@@ -144,7 +132,7 @@ if [[ "$MODE" == macos ]]; then
     cp "$ROOT/host/macos_capture.swift" "$BUILD_DIR/capture-source/main.swift"
     /usr/bin/swiftc -module-cache-path "$BUILD_DIR/swift-cache" -O -target "$(/usr/bin/uname -m)-apple-macosx13.0" \
         -framework ApplicationServices -framework Cocoa -framework IOKit \
-        -D WK_PIXEL_SCROLL "$BUILD_DIR/capture-source/main.swift" \
+        -D WK_PIXEL_SCROLL -D WK_RAW_TOUCH "$ROOT/host/WKRawTouch.swift" "$BUILD_DIR/capture-source/main.swift" \
         "$ROOT/host/clipboard/WKScrollRelay.swift" "$ROOT/host/clipboard/WKGestureRelay.swift" \
         "$ROOT/host/WKPointingSource.swift" -lcompression -o "$BUILD_DIR/macos-capture"
     echo "BUILD_OK MACOS=$BUILD_DIR/macos-capture"

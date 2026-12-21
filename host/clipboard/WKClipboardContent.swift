@@ -170,10 +170,12 @@ struct WKMessage: Codable {
         switch kind {
         case "arm", "cancel", "check", "commit", "metadata-refresh":
             guard body.isEmpty, name == nil, nonce != "0" else { throw WKClipboardError.invalid("invalid-control") }
+        case "window-paste":
+            guard name == nil, nonce != "0", body.count == 16 else { throw WKClipboardError.invalid("invalid-control") }
         case "prepare", "pull":
             guard name == nil, nonce != "0", body.count <= 512,
                   let object = try JSONSerialization.jsonObject(with: body) as? [String: String],
-                  Set(object.keys) == Set(["source", "destination", "originalSide", "originalSession", "originalStamp"]),
+                  Set(object.keys).subtracting(kind == "prepare" ? ["window"] : []) == Set(["source", "destination", "originalSide", "originalSession", "originalStamp"]), object["window"] != "0",
                   object.values.allSatisfy({ Self.validNonce($0) }),
                   object["source"] != "0", object["destination"] != "0",
                   ["0", "1"].contains(object["originalSide"] ?? ""), object["originalSession"] != "0", object["originalStamp"] != "0" else {

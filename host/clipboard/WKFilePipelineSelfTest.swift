@@ -6,7 +6,7 @@ private func wkPipelineExpect(_ value: @autoclosure () throws -> Bool, _ reason:
     if try !value() { throw WKPipelineTestFailure(description: reason) }
 }
 
-private final class WKPipelineMemoryTransport: WKTransport {
+final class WKPipelineMemoryTransport: WKTransport {
     var onReport: (Data) -> Void = { _ in }
     var onConnection: (Bool) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
@@ -18,7 +18,7 @@ private final class WKPipelineMemoryTransport: WKTransport {
 }
 
 // No listener or mount. Publishing a URL does not create/read its file.
-private final class WKPipelineMockPortal: WKFilePortalServing {
+final class WKPipelineMockPortal: WKFilePortalServing {
     struct Entry { let name: String; let size: Int; let hash: String; let url: URL }
     let root: URL
     var offers: [String: Entry] = [:]
@@ -91,6 +91,7 @@ private final class WKPipelineMockPortal: WKFilePortalServing {
     func retire(id: String) { retired.insert(id) }
 }
 
+#if !WK_CROSS_OS_TEST
 private final class WKTestClock { var now: Double = 100 }
 
 private final class WKPipelineCountedIO: WKStreamIO {
@@ -186,8 +187,14 @@ private final class WKPipelineFixture {
         at.onConnection(true); bt.onConnection(true)
         drive(20)
         try wkPipelineExpect(a.link.ready && b.link.ready, "pipeline primary handshake")
-        if legacyTarget || denyPortal { try wkPipelineExpect(!a.bulkLink.ready && !b.bulkLink.ready, "unavailable portal advertised bulk") }
-        else { try wkPipelineExpect(a.bulkLink.ready && b.bulkLink.ready, "pipeline bulk handshake") }
+        if legacyTarget || denyPortal {
+            try wkPipelineExpect(!a.bulkLink.ready && !b.bulkLink.ready, "unavailable portal advertised bulk")
+        } else if let streams {
+            try wkPipelineExpect(streams.0.isReady && streams.1.isReady, "file streams not ready")
+            try wkPipelineExpect(!a.bulkLink.ready && !b.bulkLink.ready, "unexpected legacy file channel")
+        } else {
+            try wkPipelineExpect(a.bulkLink.ready && b.bulkLink.ready, "pipeline bulk handshake")
+        }
     }
 
     deinit {
@@ -358,7 +365,10 @@ enum WKFilePipelineSelfTest {
             portal.onTree={stall(true)}
             let token=f.paste(direction,id:"9601")
             for _ in 0..<50 {f.drive(40);if f.ready(token){break}}
-            if !f.ready(token){print(f.logs.suffix(30).joined(separator:"\n"));print(f.replies.suffix(12))}
+            if !f.ready(token) {
+                print(f.logs.filter { !$0.hasPrefix("WKCLIP_STATUS PEER_VERSION ") }.suffix(30).joined(separator:"\n"))
+                print(f.replies.filter { !$0.hasPrefix("WKCLIP_LINK ") }.suffix(12))
+            }
             try wkPipelineExpect(f.ready(token),"collection did not enable native paste")
             try wkPipelineExpect(portal.trees.count==1 && portal.streamFulfilled.isEmpty,"collection waited for full body")
             let urls=(board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true])as?[URL]) ?? []
@@ -1012,3 +1022,5 @@ enum WKFilePipelineSelfTest {
 
 }
 
+
+#endif

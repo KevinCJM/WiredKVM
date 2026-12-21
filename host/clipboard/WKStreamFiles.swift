@@ -269,6 +269,7 @@ final class WKStreamSource: @unchecked Sendable {
 protocol WKStreamIO: AnyObject {
     var port: UInt8 { get }
     var writeDescriptor: Int32? { get }
+    func setWakeHandler(_ wake: @escaping () -> Void)
     func forwardControl(_ data: Data) -> Bool
     func read(maximum: Int) throws -> Data
     func write(_ data: Data) throws -> Int
@@ -278,6 +279,7 @@ protocol WKStreamIO: AnyObject {
 
 extension WKStreamIO {
     var writeDescriptor: Int32? { nil }
+    func setWakeHandler(_ wake: @escaping () -> Void) {}
     // Compatibility for injected transports; the CDC implementation borrows
     // the original batch so each short write does not copy its remaining body.
     func write(_ data: Data, offset: Int) throws -> Int {
@@ -303,6 +305,7 @@ final class WKStreamProfileIO: WKStreamIO {
     var port: UInt8 { underlying.port }
     var writeDescriptor: Int32? { underlying.writeDescriptor }
     init(_ underlying: WKStreamIO) { self.underlying = underlying }
+    func setWakeHandler(_ wake: @escaping () -> Void) { underlying.setWakeHandler(wake) }
     func forwardControl(_ data: Data) -> Bool { underlying.forwardControl(data) }
     func close() { underlying.close() }
     func read(maximum: Int) throws -> Data {
@@ -370,7 +373,7 @@ final class WKCDCStreamIO: WKStreamIO {
     var writeDescriptor: Int32? { fd >= 0 ? fd : nil }
     init(path: String, role: String) throws {
         port = role == "host" ? 0 : 1
-        guard WKCH32Device.matches(path: path, role: role) else { throw WKStreamError.invalid }
+        guard path.hasPrefix("/dev/cu."), WKCH32Device.matches(path: path, role: role) else { throw WKStreamError.invalid }
         let f = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)
         guard f >= 0 else { throw WKStreamError.system(errno) }
         // The startup image loader and clipboard stream must never read the
@@ -937,12 +940,14 @@ final class WKStreamFiles {
 #endif
                 connectionGeneration &+= 1; let generation = connectionGeneration
                 engine = e; e.setEpoch(desiredEpoch)
-                e.onWorkAvailable = { [weak self] in
+                let wake: () -> Void = { [weak self] in
                     self?.worker.async { [weak self] in
                         guard let self, self.connectionGeneration == generation else { return }
                         self.service()
                     }
                 }
+                e.onWorkAvailable = wake
+                io.setWakeHandler(wake)
                 if let fd = io.writeDescriptor {
                     writeReady = try? WKWriteReadiness(fd: fd, queue: worker) { [weak self] in
                         guard let self, self.connectionGeneration == generation else { return }
@@ -997,7 +1002,11 @@ final class WKStreamFiles {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { () throws -> WKStreamSource in
                 let bundle = try WKClipboardBundle.capture(clipboard: clipboard, expectedRevision: revision, fileReference: { url in
-                    guard let index = files.firstIndex(where: { $0.standardizedFileURL == url.standardizedFileURL }) else { throw WKStreamError.invalid }
+                    // AppKit may add a trailing slash to a directory only when reading it as NSURL.
+                    let path = url.standardizedFileURL.path
+                    guard let index = files.firstIndex(where: {
+                        $0.isFileURL && $0.host == url.host && $0.standardizedFileURL.path.utf8.elementsEqual(path.utf8)
+                    }) else { throw WKStreamError.invalid }
                     return String(index)
                 }, check: { try job.check() })
                 try job.check(); let data = try bundle.encoded(); try job.check()

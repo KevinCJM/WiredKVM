@@ -20,6 +20,8 @@ inline bool valid(const Event &e) {
         case 'B': return 0 <= e.a && e.a <= 31 && e.b == 0;
         case 'K': return 0 <= e.a && e.a <= 31 && 0 <= e.b && e.b <= 255;
         case 'C': return 0 <= e.a && e.a <= 31 && e.b == 0;
+        case 'U': return 0 <= e.a && e.a <= 255 && e.b == 0;
+        case 'O': return (e.a == 1 || e.a == 2) && e.b == 0;
         case 'T': return 4 <= e.a && e.a <= 223 && 0 <= e.b && e.b <= 2;
         case 'R': case 'P': case 'S': case 'Q': return e.a == 0 && e.b == 0;
         default: return false;
@@ -61,7 +63,7 @@ inline bool parse_capture_line(std::string_view s, Event &out) {
     int a = 0, b = 0;
     const int count = std::sscanf(line.c_str(), " %c %d %d %c", &k, &a, &b, &tail);
     if (count != 3) return false;
-    if (k == 'E') return false;
+    if (k == 'E' || k == 'O') return false; // The coordinator alone selects the USB target.
     out = {k, a, b};
     return valid(out);
 }

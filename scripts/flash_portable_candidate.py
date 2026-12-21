@@ -35,17 +35,38 @@ ACCEPTED={
 BACKUP_BYTES=576*1024
 
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def recorded_image(directory, backup=False):
+    directory=directory.resolve()
+    if not directory.is_relative_to(ROOT/'results'):
+        raise ValueError('flash record must be under project results')
+    record=json.loads((directory/'result.json').read_text())
+    if (record.get('probe'),record.get('chip'),record.get('uid'),record.get('readbackVerified'))!=(PROBE,CHIP,UID,True):
+        raise ValueError('flash record identity or readback mismatch')
+    path=directory/('before-full.bin' if backup else 'readback.bin')
+    size=record['backupBytes' if backup else 'bytes']
+    digest=record['backupSHA256' if backup else 'firmwareSHA256']
+    if not 0<size<=BACKUP_BYTES or (backup and size!=BACKUP_BYTES) or path.stat().st_size!=size or sha(path)!=digest:
+        raise ValueError('flash record size or digest mismatch')
+    return path
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     action=p.add_mutually_exclusive_group(required=True);action.add_argument('--describe',action='store_true');action.add_argument('--flash',action='store_true')
     source=p.add_mutually_exclusive_group(required=True)
     source.add_argument('--profile',type=Path)
     source.add_argument('--known',choices=ACCEPTED,help='exact pinned firmware artifact; do not validate it against later source edits')
+    source.add_argument('--restore-run',type=Path,help='restore the verified pre-flash backup from a successful run on this board')
     p.add_argument('--wlink',type=Path,required=True);p.add_argument('--output',type=Path)
-    p.add_argument('--expected-current',choices=ACCEPTED,help='explicit pinned running firmware to back up before writing')
+    expected=p.add_mutually_exclusive_group()
+    expected.add_argument('--expected-current',choices=ACCEPTED,help='explicit pinned running firmware to back up before writing')
+    expected.add_argument('--previous-run',type=Path,help='expect the independently verified readback from this board')
     a=p.parse_args()
     if sha(a.wlink)!=TOOL_SHA:raise ValueError('tool hash mismatch')
-    if a.known:
+    if a.restore_run:
+        if a.expected_current or a.previous_run:raise ValueError('restore expects the firmware read back by the same run')
+        image=recorded_image(a.restore_run,backup=True)
+    elif a.known:
         folder,digest=ACCEPTED[a.known]
         image=ROOT/'experiments/mt2-petros-profile'/folder/'wiredkvm-mt2-stage1.bin'
         if sha(image)!=digest:raise ValueError('pinned target firmware missing or changed')
@@ -55,12 +76,16 @@ def main():
         for inputs in [profile['inputs'],{str(ROOT/name):digest for name,digest in profile.get('production_inputs',{}).items()}]:
             for name,digest in inputs.items():
                 if sha(Path(name))!=digest:raise ValueError('build input changed: '+name)
+    if not 0<image.stat().st_size<=BACKUP_BYTES or image.suffix!='.bin':raise ValueError('binary outside backed-up flash range')
     if a.describe:
-        print(json.dumps({'candidateSHA256':sha(image),'bytes':image.stat().st_size,'probe':PROBE,'chip':CHIP,'uid':UID,'deviceAccess':False,'knownArtifact':a.known,'currentSourcesChecked':not bool(a.known)}));return
-    if not a.expected_current:raise ValueError('--flash requires --expected-current; never guess the active firmware')
-    folder,digest=ACCEPTED[a.expected_current]
-    baseline=ROOT/'experiments/mt2-petros-profile'/folder/'wiredkvm-mt2-stage1.bin'
-    if sha(baseline)!=digest:raise ValueError('known input firmware backup missing or changed')
+        print(json.dumps({'candidateSHA256':sha(image),'bytes':image.stat().st_size,'probe':PROBE,'chip':CHIP,'uid':UID,'deviceAccess':False,'knownArtifact':a.known,'currentSourcesChecked':a.profile is not None}));return
+    if a.previous_run or a.restore_run:
+        baseline=recorded_image(a.previous_run or a.restore_run)
+    elif a.expected_current:
+        folder,digest=ACCEPTED[a.expected_current]
+        baseline=ROOT/'experiments/mt2-petros-profile'/folder/'wiredkvm-mt2-stage1.bin'
+        if sha(baseline)!=digest:raise ValueError('known input firmware backup missing or changed')
+    else:raise ValueError('--flash requires --expected-current or --previous-run; never guess the active firmware')
     if not a.output:raise ValueError('--flash requires a fresh results directory')
     out=a.output.resolve()
     if not out.is_relative_to(ROOT/'results'):raise ValueError('output must be under project results')
@@ -84,6 +109,7 @@ def main():
     base=[a.wlink,'--device','0','--chip','CH32V4X7','--no-detach']
     status=run('identity.log',base+['status'])
     if CHIP not in status or UID not in status.lower():raise ValueError('chip identity mismatch; no flash performed')
+    if 'FlashSize(576KB)' not in status:raise ValueError('flash bank size differs from verified backup range; no flash performed')
     backup=out/'before-full.bin';readback=out/'readback.bin';written=False
     try:
         run('backup.log',base+['dump','0x08000000',str(BACKUP_BYTES),'--out',backup])
@@ -102,7 +128,7 @@ def main():
     run('resume.log',[a.wlink,'--device','0','--chip','CH32V4X7','reset','quit'])
     result={'firmwareSHA256':sha(image),'bytes':image.stat().st_size,'backupSHA256':sha(backup),'backupBytes':BACKUP_BYTES,
             'readbackVerified':True,'probe':PROBE,'uid':UID,'chip':CHIP,'runtimeAccepted':False,'clipboardAccepted':False,'autostartChanged':False,
-            'knownArtifact':a.known,'expectedCurrent':a.expected_current,'currentSourcesChecked':not bool(a.known)}
+            'knownArtifact':a.known,'expectedCurrent':a.expected_current,'baselineSHA256':sha(baseline),'currentSourcesChecked':a.profile is not None}
     (out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result))
 
 if __name__=='__main__':main()

@@ -5,8 +5,10 @@ These tests never open a serial device, EventTap, physical mouse or keyboard.
 from __future__ import annotations
 
 from collections import Counter
+import fcntl
 import json
 import os
+import pty
 from pathlib import Path
 import signal
 import socket
@@ -32,13 +34,14 @@ def wait_until(predicate, timeout=2.0):
 
 class FakeSession:
     def __init__(self, events=(), *, absolute=True, side="right", policy=None,
-                 extra=(), source="macos"):
+                 extra=(), source="macos", profile=None):
         self.events = events
         self.absolute = absolute
         self.side = side
         self.policy = policy
         self.extra = extra
         self.source = source
+        self.profile = profile
         self.frames = []
         self.counts = Counter()
         self.stop = threading.Event()
@@ -59,6 +62,9 @@ class FakeSession:
                    WK_INVERT_SCROLL="1",
                    WK_TEST_STARTED=str(self.work / "started"),
                    WK_TEST_COMMANDS=str(self.work / "commands"))
+        env.pop("WK_CH32_TARGET_PROFILE", None)
+        if self.profile:
+            env["WK_CH32_TARGET_PROFILE"] = self.profile
         args = [str(CLIENT), "--transport", f"tcp:127.0.0.1:{self.server.getsockname()[1]}",
                 "--source", self.source, "--target", "desktop", "--position", self.side,
                 "--capture", str(CAPTURE)]
@@ -132,6 +138,47 @@ class FakeSession:
 
 
 class AbsoluteMouseTests(unittest.TestCase):
+    def test_competing_controller_does_not_claim_a_busy_cdc(self):
+        master, slave = pty.openpty()
+        try:
+            fcntl.flock(slave, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = subprocess.run([CLIENT, "--transport", "cdc:" + os.ttyname(slave),
+                                     "--source", "macos", "--target", "desktop",
+                                     "--capture", str(CAPTURE)], capture_output=True, text=True, timeout=3)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("USB control interface is busy", result.stderr)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def test_ch32_usb2_can_arrive_after_a_long_wait(self):
+        ready = threading.Event()
+        def late_usb2(_, frame):
+            return ("WAIT" if frame["kind"] == "S" and not ready.is_set() else "ACK", 0)
+        with FakeSession(profile="windows", policy=late_usb2) as s:
+            self.assertTrue(wait_until(lambda: s.counts["S"] > 0))
+            time.sleep(5.4)
+            self.assertIsNone(s.proc.poll())
+            self.assertFalse((s.work / "started").exists())
+            self.assertGreater(s.counts["S"], 1)
+            ready.set()
+            self.assertTrue(wait_until(lambda: (s.work / "started").exists()))
+            self.assertIn("Q", s.counts)
+
+    def test_pending_profile_quits_or_rejects_a_broken_link(self):
+        for answer in ("WAIT", None, "ERR,unsupported"):
+            def profile_reply(_, frame):
+                return (answer if frame["kind"] == "O" else "ACK", 0)
+            with self.subTest(answer=answer), FakeSession(profile="mac", policy=profile_reply) as s:
+                self.assertTrue(wait_until(lambda: s.counts["O"] > 0))
+                if answer == "WAIT":
+                    s.finish()
+                    self.assertEqual(s.proc.returncode, 0)
+                else:
+                    self.assertTrue(wait_until(lambda: s.proc.poll() is not None))
+                    self.assertNotEqual(s.proc.returncode, 0)
+                self.assertFalse((s.work / "started").exists())
+
     def test_scroll_option_reaches_capture_and_default_clears_inherited_value(self):
         for extra in ((), ("--invert-scroll",)):
             with self.subTest(extra=extra), FakeSession(extra=extra) as s:

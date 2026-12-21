@@ -7,6 +7,7 @@
 #include <sys/proc_info.h>
 #include <sys/proc.h>
 #include <sys/file.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdint.h>
@@ -68,3 +69,6 @@ int wk_process(int pid, char *path, int capacity, uint64_t *sec, uint64_t *usec,
     return 1;
 }
 int wk_lock(int fd) { return flock(fd, LOCK_EX | LOCK_NB); }
+int wk_open_input_status(const char *path) {
+    return open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+}

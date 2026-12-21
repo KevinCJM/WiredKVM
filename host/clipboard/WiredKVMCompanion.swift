@@ -203,7 +203,7 @@ enum WKCompanionInputPolicy {
 #endif
             let transport: WKTransport = files == nil ? WKHIDTransport() :
                 WKHIDTransport.ch32Target()
-            let stream = files.map { path in WKStreamFiles { try WKCDCStreamIO(path: path, role: "target") } }
+            let stream = files.map { path in WKStreamFiles { try WKUSBFileStream.connect(path: path, role: "target") } }
             let component = WKCompanion(role: "target", clipboard: WKClipboard(board: .general), transport: transport,
                 portal: WKFilePortal(), stream: stream, pixelScrollEnabled: WKCompanionInputPolicy.legacyInputRelay)
             if let files { component.usbLinkRateProvider = { WKUSBDiscovery.rate(path: files) } }
@@ -288,10 +288,10 @@ enum WKCompanionInputPolicy {
             let runner = WKTargetAutoRunner(); runner.start(headless: headless, first: firstRun)
             withExtendedLifetime(runner) { application.run() }; return
         }
-        if let ch32Files, !WKCH32Device.matches(path: ch32Files, role: role) { wkLog("CH32 device identity/interface mismatch"); exit(2) }
+        if let ch32Files, WKUSBDiscovery.unique(role: role, files: true) != ch32Files { wkLog("CH32 device identity/interface mismatch"); exit(2) }
         let transport: WKTransport = role == "host" ? WKUnixTransport(path: socketPath!) :
             (ch32Files == nil ? WKHIDTransport() : WKHIDTransport.ch32Target())
-        let stream = ch32Files.map { path in WKStreamFiles { try WKCDCStreamIO(path: path, role: role) } }
+        let stream = ch32Files.map { path in WKStreamFiles { try WKUSBFileStream.connect(path: path, role: role) } }
         let companion = WKCompanion(role: role, clipboard: WKClipboard(board: .general), transport: transport,
                                     portal: WKFilePortal(), stream: stream, pixelScrollEnabled: WKCompanionInputPolicy.legacyInputRelay)
         if let ch32Files { companion.usbLinkRateProvider = { WKUSBDiscovery.rate(path: ch32Files) } }

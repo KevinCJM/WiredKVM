@@ -46,7 +46,7 @@ class FlashAdmissionTests(unittest.TestCase):
 
     def operation(self,argv,**kwargs):
         argv=list(map(str,argv));self.calls.append(('operation',argv))
-        if 'status' in argv:output=flash.CHIP+' '+flash.UID
+        if 'status' in argv:output=flash.CHIP+' '+flash.UID+' FlashSize(576KB)'
         elif 'dump' in argv:
             at=argv.index('dump');n=int(argv[at+2]);out=Path(argv[argv.index('--out')+1]);data=bytes(self.memory[:n])
             if self.corrupt_readback and out.name=='readback.bin':data=bytes([data[0]^1])+data[1:]
@@ -139,5 +139,19 @@ class FlashAdmissionTests(unittest.TestCase):
             self.invoke(self.flash_args())
         self.assertEqual(bytes(self.memory),self.original)
         self.assertEqual((self.output()/'restored.bin').read_bytes(),self.original)
+
+    def test_restore_record_matches_current_and_restores_all_bytes(self):
+        self.invoke(self.flash_args())
+        result=self.invoke(['--flash','--restore-run',str(self.output()),'--output',str(self.root/'results/two')])
+        self.assertFalse(result['currentSourcesChecked'])
+        self.assertEqual(bytes(self.memory),self.original)
+
+    def test_changed_readback_record_blocks_reflash_before_device_access(self):
+        self.invoke(self.flash_args())
+        (self.output()/'readback.bin').write_bytes(b'bad')
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError,'digest mismatch'):
+            self.invoke(['--flash','--known','old','--previous-run',str(self.output()),'--output',str(self.root/'results/two')])
+        self.assertEqual(self.calls,[])
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -43,6 +43,13 @@ final class WKCompanion: NSObject, NSMenuDelegate {
     }
     private var decision: Decision?
     private var highestIntentID: UInt64 = 0
+    private var targetWindow: UInt64 = 0
+    private struct GuardedPaste {
+        let id: UInt64, window: UInt64, deadline: Double
+        var revision: UInt64?
+        var acknowledged = false, requested = false, sent = false
+    }
+    private var guardedPaste: GuardedPaste?
     private var bundleResponse: WKStreamSource?
     private var decodedBundles: [String: WKClipboardBundle] = [:]
     private var preparedBundles: [String: WKClipboardBundle.Prepared] = [:]
@@ -96,13 +103,14 @@ final class WKCompanion: NSObject, NSMenuDelegate {
     }
     private struct Request: Codable {
         let source: String, destination: String, originalSide: String, originalSession: String, originalStamp: String
+        var window: String? = nil
         var origin: Origin? {
             guard let side = UInt32(originalSide), side < 2, let session = UInt64(originalSession), session > 0,
                   let stamp = UInt64(originalStamp), stamp > 0 else { return nil }
             return Origin(side: side, session: session, stamp: stamp)
         }
     }
-    private enum Purpose { case prepare(String), content(String), commit(String), offer(String, String), streamOffer(String, String), bundleMetadata(String, String), cancel }
+    private enum Purpose { case windowReplay(UInt64), prepare(String), content(String), commit(String), offer(String, String), streamOffer(String, String), bundleMetadata(String, String), cancel }
     private var lastFinishedToken: String?
     private var paste: Paste?
     private var lease: Lease?
@@ -367,6 +375,7 @@ final class WKCompanion: NSObject, NSMenuDelegate {
         if role == "host" {
             reply("WKCLIP_LINK 1"); emitRoute()
             if !ownCommit, let p = paste, !clipboardState.active(UInt64(p.id) ?? 0) { cancelPaste(notifyPeer: true) }
+            if ownCommit, let p = paste, guardedPaste?.id == UInt64(p.id), guardedPaste?.acknowledged == true { finishPaste(p) }
             if resolve { resolveDecision() }
         }
     }
@@ -380,7 +389,7 @@ final class WKCompanion: NSObject, NSMenuDelegate {
                                       destinationRevision: targetRevision, focusEpoch: d.focus)
         if (plan.action == .refresh || (plan.action == .blocked && plan.reason == 6)), clock() < d.deadline { return }
         decision = nil
-        if plan.action == .native { reply("WKCLIP_RESULT \(d.id) ready \(clipboard.changeCount)"); emitRoute(); return }
+        if plan.action == .native { guardedPaste?.revision = targetRevision; reply("WKCLIP_RESULT \(d.id) ready \(clipboard.changeCount)"); emitRoute(); return }
         guard plan.action == .transfer, link.ready, peerMetadataReady, !link.transmitting,
               let sourceOrigin = origin(plan.source) else {
             clipboardState.abort(d.id); reply("WKCLIP_RESULT \(d.id) blocked"); emitRoute(); return
@@ -394,8 +403,9 @@ final class WKCompanion: NSObject, NSMenuDelegate {
         // plan's pinned peer stamp may authorize Prepare/Pull, never that
         // unpaired advertisement (which could contain a new destination Copy).
         let peerStamp = direction == "OUT" ? plan.destination.stamp : plan.source.stamp
-        let request = Request(source: p.source, destination: String(peerStamp), originalSide: String(sourceOrigin.side),
+        var request = Request(source: p.source, destination: String(peerStamp), originalSide: String(sourceOrigin.side),
                               originalSession: String(sourceOrigin.session), originalStamp: String(sourceOrigin.stamp))
+        if let g = guardedPaste, g.id == d.id { request.window = String(g.window) }
         do {
             guard let transfer = link.send(try WKMessage(kind: direction == "OUT" ? "prepare" : "pull", nonce: id,
                 body: JSONEncoder().encode(request)).encoded()) else { throw WKStreamError.disconnected }
@@ -545,7 +555,8 @@ final class WKCompanion: NSObject, NSMenuDelegate {
         }
     }
     private func updateBulk() {
-        let enabled = portalReady && link.ready
+        // The legacy file channel has a different handshake and failure domain.
+        let enabled = stream == nil && portalReady && link.ready
         if enabled != bulkPhysical { bulkPhysical = enabled; bulkLink.connected(enabled, at: clock()) }
     }
     private func connectionChanged(_ ready: Bool) {
@@ -554,6 +565,7 @@ final class WKCompanion: NSObject, NSMenuDelegate {
         lastPortalCounts = nil; peerPortalCounts = nil; portalCountsSent = 0; portalCountsSentAt = -10
         if let rate = usbLinkRate,
            let line = WKMetadata.line(role: role, event: "TRANSPORT", fields: ["phase":"RESULT","usbMbps":rate.mbps]) { log(line) }
+        targetWindow = 0; guardedPaste = nil
         pendingStreamDiagnostic = nil
         preparing = nil; streamResponse = nil; lastFinishedToken = nil; peerBulkImages = false; imageJob?.cancel(); imageJob = nil; imageReady = nil; decodedImage = nil
         stream?.setEpoch(ready ? (link.session ^ link.peerSession) : 0)
@@ -593,6 +605,13 @@ final class WKCompanion: NSObject, NSMenuDelegate {
         if role != "host", fnKey.receive(data, at: clock()) { return }
         if data.prefix(4) == Self.fileMagic { bulkLink.receive(data, at: clock()); return }
         link.receive(data, at: clock())
+        if role == "host", link.ready, let r = WKReport(data, wireMagic: Self.magic), r.session == link.peerSession,
+           r.kind == .pong, r.flags == 0x43, r.sequence == 0, r.transfer == 0, r.payload.count == 12,
+           r.payload.prefix(4) == Data("WKFW".utf8) {
+            targetWindow = r.payload.readLE(at: 4)
+            reply("WKCLIP_WINDOW \(targetWindow)")
+            return
+        }
         if link.ready, let report = WKReport(data, wireMagic: Self.magic), report.flags == 0x42 {
             receiveMetadata(report); return
         }
@@ -718,10 +737,12 @@ final class WKCompanion: NSObject, NSMenuDelegate {
             if commit(p.id) { finishPaste(p) } else { cancelPaste(notifyPeer: true) }
         }
         pumpFiles()
+        pumpWindowReplay()
     }
     func pollClipboard(_ now: Double) {
         let current = clipboard.changeCount
         guard current != revision else { return }
+        discardWindowReplay()
         revision = current; committed = nil; localOrigin = nil
         if role == "host" {
             departure = nil
@@ -761,6 +782,14 @@ final class WKCompanion: NSObject, NSMenuDelegate {
     func command(_ line: String) {
         guard role == "host" else { return }
         let w = line.split(separator: " ").map(String.init)
+        if w.count == 2, w[0] == "REPLAY", let id = UInt64(w[1]) {
+            guard guardedPaste?.id == id, guardedPaste?.revision != nil else { return }
+            guardedPaste?.requested = true
+            pumpWindowReplay()
+            return
+        }
+        if w.first == "CONTEXT" || w.first == "SELECT" ||
+            (w.first == "CANCEL" && (w.last == "0" || w.last == guardedPaste.map { String($0.id) })) { discardWindowReplay() }
         if w.count == 2 && w[0] == "CANCEL" {
             if let d = decision, w[1] == "0" || w[1] == String(d.id) {
                 clipboardState.abort(d.id); decision = nil; reply("WKCLIP_RESULT \(d.id) cancelled"); emitRoute()
@@ -798,13 +827,18 @@ final class WKCompanion: NSObject, NSMenuDelegate {
             _ = clipboardState.select(sequence: sequence, side: source, cut: w[3] == "cut", baselineStamp: baseline)
             emitRoute(); return
         }
-        guard w.count == 6, w[0] == "PASTE", let id = UInt64(w[1]), id > 0, let destination = UInt32(w[2]), destination < 2,
+        guard (w.count == 6 && w[0] == "PASTE") || (w.count == 7 && w[0] == "WINPASTE"), let id = UInt64(w[1]), id > 0, let destination = UInt32(w[2]), destination < 2,
               let sequence = UInt64(w[3]), let destinationRevision = UInt64(w[4]), let focus = UInt64(w[5]) else { return }
         if paste?.id == w[1] || decision?.id == id || lastFinishedToken == w[1] { return }
         guard id > highestIntentID, focus == clipboardState.projection.focusEpoch,
               destination == clipboardState.projection.contextSide else { return }
         highestIntentID = id
         cancelPaste(notifyPeer: true)
+        guardedPaste = nil
+        if w[0] == "WINPASTE" {
+            guard destination == 1, targetWindow != 0, UInt64(w[6]) == targetWindow else { reply("WKCLIP_RESULT \(id) blocked"); return }
+            guardedPaste = GuardedPaste(id: id, window: targetWindow, deadline: clock() + Self.pasteLifetime)
+        }
         if let old = decision { clipboardState.abort(old.id); reply("WKCLIP_RESULT \(old.id) cancelled") }
         pollClipboard(clock())
         decision = Decision(id: id, destination: destination, sequence: sequence, revision: destinationRevision,
@@ -812,6 +846,26 @@ final class WKCompanion: NSObject, NSMenuDelegate {
         metadataQuery = departure?.nonce ?? String(id)
         resolveDecision()
         if decision == nil, metadataQuery == String(id) { metadataQuery = nil }
+    }
+    private func discardWindowReplay() {
+        guard let g = guardedPaste else { return }
+        guardedPaste = nil
+        if g.sent || g.requested {
+            notifyCancel(String(g.id))
+            reply("WKCLIP_RESULT \(g.id) blocked")
+        }
+    }
+    private func pumpWindowReplay() {
+        guard let g = guardedPaste, g.requested, !g.sent, let rev = g.revision else { return }
+        guard g.window == targetWindow, clock() < g.deadline,
+              clipboardState.projection.contextSide == 1, link.ready else { discardWindowReplay(); return }
+        guard !link.transmitting else { return }
+        var body = Data(); body.appendLE(g.window); body.appendLE(rev)
+        if let bytes = try? WKMessage(kind: "window-paste", nonce: String(g.id), body: body).encoded(),
+           let transfer = link.send(bytes) {
+            guardedPaste?.sent = true
+            purposes[transfer] = .windowReplay(g.id)
+        }
     }
     private func cancelPaste(notifyPeer: Bool) {
         guard let p = paste else { return }
@@ -839,6 +893,9 @@ final class WKCompanion: NSObject, NSMenuDelegate {
     }
     private func finishPaste(_ p: Paste) {
         guard paste?.token == p.token else { return }
+        if guardedPaste?.id == UInt64(p.token) {
+            guardedPaste?.revision = peerCommitReceipt?.snapshot.revision
+        }
         paste = nil; lastFinishedToken = p.token; reply("WKCLIP_RESULT \(p.token) ready \(clipboard.changeCount)"); emitRoute()
         peerCommitReceipt = nil
         requiredReady.removeValue(forKey: p.id)
@@ -1068,6 +1125,11 @@ final class WKCompanion: NSObject, NSMenuDelegate {
     private func completed(_ id: UInt32, _ accepted: Bool) {
         guard let purpose = purposes.removeValue(forKey: id) else { return }
         switch purpose {
+        case .windowReplay(let id):
+            if guardedPaste?.id == id {
+                guardedPaste = nil
+                reply("WKCLIP_RESULT \(id) " + (accepted ? "pasted" : "blocked"))
+            }
         case .prepare(let nonce):
             guard let p = paste, p.id == nonce else { return }
             guard accepted, p.revision == clipboard.changeCount else { cancelPaste(notifyPeer: true); return }
@@ -1093,8 +1155,12 @@ final class WKCompanion: NSObject, NSMenuDelegate {
             metadataCompleted(nonce, accepted)
         case .commit(let nonce):
             guard let p = paste, p.id == nonce else { return }
-            if accepted && p.revision == clipboard.changeCount { finishPaste(p) }
-            else { cancelPaste(notifyPeer: true) }
+            guard accepted, p.revision == clipboard.changeCount else { cancelPaste(notifyPeer: true); return }
+            if guardedPaste?.id == UInt64(p.id) {
+                guardedPaste?.acknowledged = true
+                guard peerCommitReceipt?.id == UInt64(p.id) else { return }
+            }
+            finishPaste(p)
         case .cancel: break
         }
     }

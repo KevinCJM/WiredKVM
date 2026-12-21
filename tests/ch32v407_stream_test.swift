@@ -117,6 +117,7 @@ private final class WriteProbeIO: WKStreamIO {
         if CommandLine.arguments.contains("--state-pipeline") {
             try WKFilePipelineSelfTest.run(); print("CLIPBOARD_STATE_PIPELINE_PASS"); return
         }
+        if CommandLine.arguments.contains("--usb-file-stream") { try WKUSBFileSelfTest.run(); return }
 #if WK_TREE
         if CommandLine.arguments.contains("--collections") { try WKCollectionTransferSelfTest.run(root); return }
         if CommandLine.arguments.contains("--collection-pipeline") {
